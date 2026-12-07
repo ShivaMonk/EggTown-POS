@@ -1,0 +1,585 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted administrator role lookup record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 },
+        "role": { "type": "string", "enum": ["owner", "manager"] },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated user profile and RBAC role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "role": { "type": "string", "enum": ["owner", "manager", "cashier", "kitchen", "driver", "accounts", "customer"] },
+        "status": { "type": "string", "enum": ["active", "inactive", "invited"] },
+        "permissions": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "status", "createdAt", "updatedAt"]
+    },
+    "RoleConfig": {
+      "title": "RoleConfig",
+      "description": "Configurable permission set for a user role.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 40 },
+        "name": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "permissions": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "permissions", "updatedAt"]
+    },
+    "RestaurantSettings": {
+      "title": "RestaurantSettings",
+      "description": "Public or private restaurant operational settings.",
+      "type": "object",
+      "properties": {
+        "scope": { "type": "string", "enum": ["public", "private"] },
+        "restaurantName": { "type": "string", "maxLength": 120 },
+        "tagline": { "type": "string", "maxLength": 160 },
+        "address": { "type": "string", "maxLength": 250 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "currency": { "type": "string", "maxLength": 10 },
+        "timezone": { "type": "string", "maxLength": 60 },
+        "abn": { "type": "string", "maxLength": 40 },
+        "gstRegistered": { "type": "boolean" },
+        "gstRate": { "type": "number" },
+        "gstInclusivePricing": { "type": "boolean" },
+        "onlineOrderingPaused": { "type": "boolean" },
+        "deliveryPaused": { "type": "boolean" },
+        "temporaryClosureMessage": { "type": "string", "maxLength": 300 },
+        "defaultPrepTimeMins": { "type": "number" },
+        "deliveryConfig": { "type": "object" },
+        "openingHours": { "type": "object" },
+        "publicHolidayHours": { "type": "string", "maxLength": 500 },
+        "receiptConfig": { "type": "object" },
+        "printerConfig": { "type": "object" },
+        "paymentMethods": { "type": "object" },
+        "integrations": { "type": "object" },
+        "notificationsConfig": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["scope", "updatedAt"]
+    },
+    "MenuCategory": {
+      "title": "MenuCategory",
+      "description": "Published menu category.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "sortOrder": { "type": "number" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "sortOrder", "active", "updatedAt"]
+    },
+    "MenuProduct": {
+      "title": "MenuProduct",
+      "description": "Published restaurant menu item without confidential cost fields.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "sku": { "type": "string", "maxLength": 40 },
+        "name": { "type": "string", "maxLength": 120 },
+        "categoryId": { "type": "string", "maxLength": 64 },
+        "categoryName": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 500 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "price": { "type": "number" },
+        "prepTimeMins": { "type": "number" },
+        "spiceLevel": { "type": "string", "enum": ["none", "mild", "medium", "hot"] },
+        "supportsSpiceSelection": { "type": "boolean" },
+        "addons": { "type": "array" },
+        "allergens": { "type": "string", "maxLength": 300 },
+        "allergensVerified": { "type": "boolean" },
+        "gstClassification": { "type": "string", "enum": ["gst_inclusive", "gst_free", "input_taxed"] },
+        "available": { "type": "boolean" },
+        "channelPrices": { "type": "object" },
+        "isNew": { "type": "boolean" },
+        "isHot": { "type": "boolean" },
+        "sortOrder": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "categoryId", "categoryName", "price", "gstClassification", "available", "sortOrder", "updatedAt"]
+    },
+    "ProductModifier": {
+      "title": "ProductModifier",
+      "description": "Configurable add-on or option for menu products.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 80 },
+        "price": { "type": "number" },
+        "available": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "price", "available", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Unified restaurant order across POS, dine-in, pickup, website, and marketplaces.",
+      "type": "object",
+      "properties": {
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "externalOrderId": { "type": "string", "maxLength": 120 },
+        "environment": { "type": "string", "enum": ["production", "test"] },
+        "source": { "type": "string", "enum": ["pos", "website", "ubereats", "doordash", "phone", "table_qr"] },
+        "orderType": { "type": "string", "enum": ["dine_in", "pickup", "delivery"] },
+        "status": { "type": "string", "enum": ["new", "accepted", "preparing", "ready", "collected", "out_for_delivery", "completed", "rejected", "cancelled", "refunded"] },
+        "paymentStatus": { "type": "string", "enum": ["unpaid", "pending", "partially_paid", "paid", "partially_refunded", "refunded"] },
+        "tableId": { "type": "string", "maxLength": 64 },
+        "tableNumber": { "type": "string", "maxLength": 32 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerUid": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 40 },
+        "customerEmail": { "type": "string", "maxLength": 200 },
+        "deliveryAddress": { "type": "string", "maxLength": 300 },
+        "deliveryDistanceKm": { "type": "number" },
+        "deliveryFee": { "type": "number" },
+        "deliveryStatus": { "type": "string", "maxLength": 40 },
+        "driverId": { "type": "string", "maxLength": 128 },
+        "driverName": { "type": "string", "maxLength": 120 },
+        "items": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "couponCode": { "type": "string", "maxLength": 40 },
+        "gstAmount": { "type": "number" },
+        "marketplaceCommission": { "type": "number" },
+        "total": { "type": "number" },
+        "paidAmount": { "type": "number" },
+        "refundedAmount": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "prepTimeMins": { "type": "number" },
+        "scheduledFor": { "type": "string", "maxLength": 60 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "inventoryDeducted": { "type": "boolean" },
+        "assignedStaffId": { "type": "string", "maxLength": 128 },
+        "assignedStaffName": { "type": "string", "maxLength": 120 },
+        "statusHistory": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderNumber", "environment", "source", "orderType", "status", "paymentStatus", "items", "subtotal", "discountAmount", "deliveryFee", "gstAmount", "total", "paidAmount", "refundedAmount", "idempotencyKey", "createdAt", "updatedAt"]
+    },
+    "OrderItemRecord": {
+      "title": "OrderItemRecord",
+      "description": "Normalized order line item for granular reporting and kitchen tracking.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "maxLength": 128 },
+        "environment": { "type": "string", "enum": ["production", "test"] },
+        "productId": { "type": "string", "maxLength": 64 },
+        "productName": { "type": "string", "maxLength": 120 },
+        "categoryName": { "type": "string", "maxLength": 80 },
+        "quantity": { "type": "number" },
+        "unitPrice": { "type": "number" },
+        "lineTotal": { "type": "number" },
+        "completed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "environment", "productId", "productName", "quantity", "unitPrice", "lineTotal", "createdAt"]
+    },
+    "PaymentRecord": {
+      "title": "PaymentRecord",
+      "description": "Recorded payment transaction linked to an order.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "environment": { "type": "string", "enum": ["production", "test"] },
+        "method": { "type": "string", "enum": ["cash", "eftpos", "card", "online_stripe", "voucher", "marketplace_prepaid"] },
+        "amount": { "type": "number" },
+        "cashReceived": { "type": "number" },
+        "changeGiven": { "type": "number" },
+        "reference": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["confirmed", "pending", "failed", "refunded"] },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "recordedByUid": { "type": "string", "maxLength": 128 },
+        "recordedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "environment", "method", "amount", "status", "idempotencyKey", "recordedByUid", "createdAt"]
+    },
+    "RefundRecord": {
+      "title": "RefundRecord",
+      "description": "Manager-approved partial or full refund.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "environment": { "type": "string", "enum": ["production", "test"] },
+        "amount": { "type": "number" },
+        "method": { "type": "string", "maxLength": 40 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "approvedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "environment", "amount", "reason", "approvedByUid", "createdAt"]
+    },
+    "CustomerProfile": {
+      "title": "CustomerProfile",
+      "description": "PII-isolated customer profile and loyalty balance.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 200 },
+        "defaultAddress": { "type": "string", "maxLength": 300 },
+        "loyaltyPoints": { "type": "number" },
+        "totalOrders": { "type": "number" },
+        "totalSpent": { "type": "number" },
+        "marketingConsent": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "loyaltyPoints", "marketingConsent", "createdAt", "updatedAt"]
+    },
+    "DiningTable": {
+      "title": "DiningTable",
+      "description": "Configurable floor-plan table.",
+      "type": "object",
+      "properties": {
+        "tableNumber": { "type": "string", "maxLength": 20 },
+        "label": { "type": "string", "maxLength": 60 },
+        "capacity": { "type": "number" },
+        "status": { "type": "string", "enum": ["available", "occupied", "reserved"] },
+        "zone": { "type": "string", "maxLength": 40 },
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "currentOrderId": { "type": "string", "maxLength": 128 },
+        "mergedWith": { "type": "string", "maxLength": 64 },
+        "reservationName": { "type": "string", "maxLength": 120 },
+        "reservationTime": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tableNumber", "capacity", "status", "x", "y", "updatedAt"]
+    },
+    "KitchenTicket": {
+      "title": "KitchenTicket",
+      "description": "Kitchen Display System ticket synchronized with orders.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "environment": { "type": "string", "enum": ["production", "test"] },
+        "source": { "type": "string", "maxLength": 30 },
+        "orderType": { "type": "string", "maxLength": 30 },
+        "tableNumber": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["new", "accepted", "preparing", "ready", "completed", "cancelled"] },
+        "items": { "type": "array" },
+        "allergyAlerts": { "type": "string", "maxLength": 300 },
+        "estimatedMins": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "orderNumber", "environment", "status", "items", "createdAt", "updatedAt"]
+    },
+    "DeliveryAssignment": {
+      "title": "DeliveryAssignment",
+      "description": "Restaurant-managed internal delivery assignment.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "environment": { "type": "string", "enum": ["production", "test"] },
+        "driverId": { "type": "string", "maxLength": 128 },
+        "driverName": { "type": "string", "maxLength": 120 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 40 },
+        "deliveryAddress": { "type": "string", "maxLength": 300 },
+        "distanceKm": { "type": "number" },
+        "deliveryFee": { "type": "number" },
+        "status": { "type": "string", "enum": ["unassigned", "assigned", "picked_up", "out_for_delivery", "delivered", "failed"] },
+        "deliveryNotes": { "type": "string", "maxLength": 400 },
+        "proofOfDeliveryNote": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "orderNumber", "environment", "deliveryAddress", "status", "createdAt", "updatedAt"]
+    },
+    "DriverProfile": {
+      "title": "DriverProfile",
+      "description": "Internal delivery driver availability and profile.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "vehicleInfo": { "type": "string", "maxLength": 120 },
+        "available": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "available", "updatedAt"]
+    },
+    "Ingredient": {
+      "title": "Ingredient",
+      "description": "Restaurant ingredient stock item.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "maxLength": 60 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "supplierName": { "type": "string", "maxLength": 120 },
+        "unit": { "type": "string", "maxLength": 24 },
+        "unitCost": { "type": "number" },
+        "currentStock": { "type": "number" },
+        "minStockLevel": { "type": "number" },
+        "expiryDate": { "type": "string", "maxLength": 40 },
+        "batchNumber": { "type": "string", "maxLength": 60 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "unit", "unitCost", "currentStock", "minStockLevel", "updatedAt"]
+    },
+    "RecipeBOM": {
+      "title": "RecipeBOM",
+      "description": "Admin-defined bill-of-materials and confidential ingredient cost for a dish.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "maxLength": 64 },
+        "productName": { "type": "string", "maxLength": 120 },
+        "ingredients": { "type": "array" },
+        "manualUnitCost": { "type": "number" },
+        "deductionStage": { "type": "string", "enum": ["accepted", "preparing", "ready"] },
+        "verifiedByAdmin": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "productName", "ingredients", "deductionStage", "updatedAt"]
+    },
+    "InventoryTransaction": {
+      "title": "InventoryTransaction",
+      "description": "Stock receiving, deduction, wastage, stocktake, or adjustment log.",
+      "type": "object",
+      "properties": {
+        "ingredientId": { "type": "string", "maxLength": 128 },
+        "ingredientName": { "type": "string", "maxLength": 120 },
+        "type": { "type": "string", "enum": ["receive", "order_deduction", "wastage", "damaged", "expired", "stocktake", "adjustment", "refund_restore"] },
+        "quantityDelta": { "type": "number" },
+        "unitCost": { "type": "number" },
+        "totalCost": { "type": "number" },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "performedByUid": { "type": "string", "maxLength": 128 },
+        "performedByName": { "type": "string", "maxLength": 120 },
+        "environment": { "type": "string", "enum": ["production", "test"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ingredientId", "ingredientName", "type", "quantityDelta", "unitCost", "totalCost", "performedByUid", "environment", "createdAt"]
+    },
+    "Supplier": {
+      "title": "Supplier",
+      "description": "Ingredient or packaging vendor.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 120 },
+        "contactName": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 200 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "updatedAt"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Operating expense record.",
+      "type": "object",
+      "properties": {
+        "environment": { "type": "string", "enum": ["production", "test"] },
+        "category": { "type": "string", "enum": ["rent", "wages", "electricity", "ingredients", "packaging", "advertising", "delivery", "other"] },
+        "description": { "type": "string", "maxLength": 300 },
+        "amount": { "type": "number" },
+        "gstIncluded": { "type": "boolean" },
+        "gstAmount": { "type": "number" },
+        "paymentMethod": { "type": "string", "maxLength": 40 },
+        "paidFromCashRegister": { "type": "boolean" },
+        "vendor": { "type": "string", "maxLength": 120 },
+        "date": { "type": "string", "maxLength": 20 },
+        "recordedByUid": { "type": "string", "maxLength": 128 },
+        "recordedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["environment", "category", "description", "amount", "date", "recordedByUid", "createdAt"]
+    },
+    "CashRegisterShift": {
+      "title": "CashRegisterShift",
+      "description": "Cash drawer shift open/close reconciliation.",
+      "type": "object",
+      "properties": {
+        "environment": { "type": "string", "enum": ["production", "test"] },
+        "status": { "type": "string", "enum": ["open", "closed", "approved"] },
+        "staffUid": { "type": "string", "maxLength": 128 },
+        "staffName": { "type": "string", "maxLength": 120 },
+        "openingBalance": { "type": "number" },
+        "cashSales": { "type": "number" },
+        "cashRefunds": { "type": "number" },
+        "cashExpenses": { "type": "number" },
+        "cashDeposits": { "type": "number" },
+        "expectedClosing": { "type": "number" },
+        "actualCounted": { "type": "number" },
+        "variance": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 400 },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "approvedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["environment", "status", "staffUid", "staffName", "openingBalance", "createdAt", "updatedAt"]
+    },
+    "Coupon": {
+      "title": "Coupon",
+      "description": "Promotional coupon or scheduled offer.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 40 },
+        "title": { "type": "string", "maxLength": 120 },
+        "type": { "type": "string", "enum": ["percentage", "fixed", "free_delivery", "first_order", "meal_deal"] },
+        "value": { "type": "number" },
+        "minOrderAmount": { "type": "number" },
+        "channels": { "type": "array" },
+        "categoryIds": { "type": "array" },
+        "active": { "type": "boolean" },
+        "startsAt": { "type": "string", "maxLength": 40 },
+        "endsAt": { "type": "string", "maxLength": 40 },
+        "usageCount": { "type": "number" },
+        "maxUses": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "title", "type", "value", "minOrderAmount", "active", "updatedAt"]
+    },
+    "LoyaltyTransaction": {
+      "title": "LoyaltyTransaction",
+      "description": "Customer loyalty points earn/redeem entry.",
+      "type": "object",
+      "properties": {
+        "customerUid": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "environment": { "type": "string", "enum": ["production", "test"] },
+        "type": { "type": "string", "enum": ["earn", "redeem", "adjust"] },
+        "points": { "type": "number" },
+        "description": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["customerUid", "environment", "type", "points", "createdAt"]
+    },
+    "IntegrationEvent": {
+      "title": "IntegrationEvent",
+      "description": "External API webhook, sync, or error log.",
+      "type": "object",
+      "properties": {
+        "provider": { "type": "string", "enum": ["ubereats", "doordash", "google_maps", "stripe", "accounting", "notifications"] },
+        "eventType": { "type": "string", "maxLength": 80 },
+        "externalEventId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["received", "processed", "failed", "duplicate"] },
+        "environment": { "type": "string", "enum": ["production", "test"] },
+        "summary": { "type": "string", "maxLength": 400 },
+        "errorMessage": { "type": "string", "maxLength": 400 },
+        "retryCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["provider", "eventType", "status", "environment", "summary", "createdAt"]
+    },
+    "MarketplaceSettlement": {
+      "title": "MarketplaceSettlement",
+      "description": "Reconciled Uber Eats or DoorDash payout settlement.",
+      "type": "object",
+      "properties": {
+        "provider": { "type": "string", "enum": ["ubereats", "doordash"] },
+        "environment": { "type": "string", "enum": ["production", "test"] },
+        "periodStart": { "type": "string", "maxLength": 20 },
+        "periodEnd": { "type": "string", "maxLength": 20 },
+        "grossSales": { "type": "number" },
+        "commissions": { "type": "number" },
+        "fees": { "type": "number" },
+        "adjustments": { "type": "number" },
+        "netSettlement": { "type": "number" },
+        "orderCount": { "type": "number" },
+        "reference": { "type": "string", "maxLength": 120 },
+        "importedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["provider", "environment", "periodStart", "periodEnd", "grossSales", "commissions", "netSettlement", "importedByUid", "createdAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "Operational alert or remaining task.",
+      "type": "object",
+      "properties": {
+        "targetRole": { "type": "string", "maxLength": 40 },
+        "targetUid": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 140 },
+        "message": { "type": "string", "maxLength": 400 },
+        "type": { "type": "string", "enum": ["order", "inventory", "shift", "integration", "task"] },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["targetRole", "title", "message", "type", "read", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable administrative and operational activity log.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "actorRole": { "type": "string", "maxLength": 40 },
+        "action": { "type": "string", "maxLength": 100 },
+        "resourceType": { "type": "string", "maxLength": 60 },
+        "resourceId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 500 },
+        "environment": { "type": "string", "enum": ["production", "test"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "actorRole", "action", "resourceType", "environment", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": { "schema": { "$ref": "#/entities/AdminRecord" }, "description": "Owner/Admin RBAC authority records." },
+    "/users/{userId}": { "schema": { "$ref": "#/entities/UserAccount" }, "description": "User profiles and RBAC roles." },
+    "/roles/{roleId}": { "schema": { "$ref": "#/entities/RoleConfig" }, "description": "Role permission definitions." },
+    "/restaurant_settings/{settingId}": { "schema": { "$ref": "#/entities/RestaurantSettings" }, "description": "Public and private restaurant settings." },
+    "/menu_categories/{categoryId}": { "schema": { "$ref": "#/entities/MenuCategory" }, "description": "Menu category catalog." },
+    "/menu_products/{productId}": { "schema": { "$ref": "#/entities/MenuProduct" }, "description": "Published 38 menu items." },
+    "/product_modifiers/{modifierId}": { "schema": { "$ref": "#/entities/ProductModifier" }, "description": "Configurable dish add-ons." },
+    "/orders/{orderId}": { "schema": { "$ref": "#/entities/Order" }, "description": "Unified POS, website, and marketplace orders." },
+    "/order_items/{itemId}": { "schema": { "$ref": "#/entities/OrderItemRecord" }, "description": "Normalized order line items." },
+    "/payments/{paymentId}": { "schema": { "$ref": "#/entities/PaymentRecord" }, "description": "Order payments." },
+    "/refunds/{refundId}": { "schema": { "$ref": "#/entities/RefundRecord" }, "description": "Manager-approved refunds." },
+    "/customers/{customerId}": { "schema": { "$ref": "#/entities/CustomerProfile" }, "description": "PII-isolated customer records and loyalty." },
+    "/tables/{tableId}": { "schema": { "$ref": "#/entities/DiningTable" }, "description": "Editable restaurant floor plan tables." },
+    "/kitchen_tickets/{ticketId}": { "schema": { "$ref": "#/entities/KitchenTicket" }, "description": "Real-time Kitchen Display System tickets." },
+    "/deliveries/{deliveryId}": { "schema": { "$ref": "#/entities/DeliveryAssignment" }, "description": "Internal restaurant delivery assignments." },
+    "/drivers/{driverId}": { "schema": { "$ref": "#/entities/DriverProfile" }, "description": "Delivery driver status profiles." },
+    "/ingredients/{ingredientId}": { "schema": { "$ref": "#/entities/Ingredient" }, "description": "Ingredient inventory stock." },
+    "/recipes/{recipeId}": { "schema": { "$ref": "#/entities/RecipeBOM" }, "description": "Admin-defined dish recipes and ingredient costs." },
+    "/inventory_transactions/{txId}": { "schema": { "$ref": "#/entities/InventoryTransaction" }, "description": "Inventory stock movements and wastage." },
+    "/suppliers/{supplierId}": { "schema": { "$ref": "#/entities/Supplier" }, "description": "Ingredient suppliers." },
+    "/expenses/{expenseId}": { "schema": { "$ref": "#/entities/Expense" }, "description": "Operating expenses." },
+    "/cash_register_shifts/{shiftId}": { "schema": { "$ref": "#/entities/CashRegisterShift" }, "description": "Cash register shift reconciliations." },
+    "/coupons/{couponId}": { "schema": { "$ref": "#/entities/Coupon" }, "description": "Discount coupons and scheduled promotions." },
+    "/loyalty_transactions/{txId}": { "schema": { "$ref": "#/entities/LoyaltyTransaction" }, "description": "Customer loyalty earn/redeem history." },
+    "/integration_events/{eventId}": { "schema": { "$ref": "#/entities/IntegrationEvent" }, "description": "External integration logs and webhook events." },
+    "/settlements/{settlementId}": { "schema": { "$ref": "#/entities/MarketplaceSettlement" }, "description": "Uber Eats and DoorDash settlement records." },
+    "/notifications/{notificationId}": { "schema": { "$ref": "#/entities/NotificationItem" }, "description": "Operational notifications and tasks." },
+    "/audit_logs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Immutable activity audit log." }
+  }
+}

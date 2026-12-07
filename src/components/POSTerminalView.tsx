@@ -1,0 +1,1904 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Banknote,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  CreditCard,
+  Flame,
+  Maximize2,
+  Minimize2,
+  Minus,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PauseCircle,
+  PlayCircle,
+  Plus,
+  Receipt,
+  RotateCcw,
+  Search,
+  ShoppingCart,
+  SlidersHorizontal,
+  Split,
+  Tag,
+  Trash2,
+  Truck,
+  User,
+  Utensils,
+  X,
+} from 'lucide-react';
+import { useApp } from '../contexts/AppContext';
+import {
+  calculateOrderTotals,
+  evaluateCoupon,
+  formatAUD,
+  generateId,
+  roundMoney,
+} from '../lib/calculations';
+import { createOrderAtomic, recordOrderPayment } from '../lib/firestoreOps';
+import {
+  MenuProduct,
+  Order,
+  OrderItem,
+  OrderType,
+  PaymentMethod,
+  SelectedAddon,
+  SpiceLevel,
+} from '../types';
+import { ReceiptModal } from './ReceiptModal';
+
+interface SplitPaymentRow {
+  id: string;
+  method: PaymentMethod;
+  amount: number;
+  cashReceived?: number;
+  reference?: string;
+}
+
+interface POSTerminalViewProps {
+  sidebarCollapsed?: boolean;
+  onToggleSidebar?: () => void;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
+}
+
+export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
+  sidebarCollapsed = false,
+  onToggleSidebar,
+  isFullscreen = false,
+  onToggleFullscreen,
+}) => {
+  const {
+    categories,
+    products,
+    modifiers,
+    tables,
+    coupons,
+    orders,
+    publicSettings,
+    userAccount,
+    environment,
+    addToast,
+    activeTableForPos,
+    setActiveTableForPos,
+  } = useApp();
+
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // Cart & Order State
+  const [cart, setCart] = useState<OrderItem[]>([]);
+  const [orderType, setOrderType] = useState<OrderType>('pickup');
+  const [selectedTableId, setSelectedTableId] = useState<string>('');
+  const [customerName, setCustomerName] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [customerEmail, setCustomerEmail] = useState('');
+  const [orderNotes, setOrderNotes] = useState('');
+  const [resumedOrderNumber, setResumedOrderNumber] = useState<string | null>(null);
+  const [showCustomerDetails, setShowCustomerDetails] = useState(true);
+  const [showDiscountRow, setShowDiscountRow] = useState(false);
+
+  // Quick-add tactile visual feedback
+  const [recentlyAddedId, setRecentlyAddedId] = useState<string | null>(null);
+
+  // Delivery manual / Google Maps calculator
+  const [deliveryAddress, setDeliveryAddress] = useState('');
+  const [manualDistanceKm, setManualDistanceKm] = useState('');
+  const [deliveryFee, setDeliveryFee] = useState(0);
+  const [deliveryBreakdown, setDeliveryBreakdown] = useState('');
+  const [deliveryError, setDeliveryError] = useState('');
+
+  // Discounts & Coupons
+  const [couponInput, setCouponInput] = useState('');
+  const [appliedCouponCode, setAppliedCouponCode] = useState('');
+  const [manualDiscount, setManualDiscount] = useState(0);
+
+  // Customization Modal (supports adding new custom item OR editing an existing cart line)
+  const [customizingProduct, setCustomizingProduct] = useState<MenuProduct | null>(null);
+  const [editingLineId, setEditingLineId] = useState<string | null>(null);
+  const [customSpice, setCustomSpice] = useState<SpiceLevel>('medium');
+  const [customAddons, setCustomAddons] = useState<SelectedAddon[]>([]);
+  const [customInstructions, setCustomInstructions] = useState('');
+  const [customQty, setCustomQty] = useState(1);
+
+  // Payment & Split Bill Modal
+  const [showPaymentModal, setShowPaymentModal] = useState(false);
+  const [splitWays, setSplitWays] = useState(1);
+  const [splitPayments, setSplitPayments] = useState<SplitPaymentRow[]>([]);
+  const [activePayMethod, setActivePayMethod] = useState<PaymentMethod>('cash');
+  const [activePayAmount, setActivePayAmount] = useState('');
+  const [cashReceivedInput, setCashReceivedInput] = useState('');
+  const [paymentRefInput, setPaymentRefInput] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [idempotencyKey, setIdempotencyKey] = useState(() => generateId('pos'));
+
+  // Held Orders Drawer, Mobile/Portrait Tablet Order Sheet & Receipt Modal
+  const [showHeldModal, setShowHeldModal] = useState(false);
+  const [mobileTicketOpen, setMobileTicketOpen] = useState(false);
+  const [receiptOrder, setReceiptOrder] = useState<Order | null>(null);
+
+  useEffect(() => {
+    if (activeTableForPos) {
+      setOrderType('dine_in');
+      setSelectedTableId(activeTableForPos.id);
+      setShowCustomerDetails(true);
+      setActiveTableForPos(null);
+    }
+  }, [activeTableForPos, setActiveTableForPos]);
+
+  // Escape key exits full-screen POS mode cleanly
+  useEffect(() => {
+    if (!isFullscreen || !onToggleFullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !showPaymentModal && !customizingProduct && !showHeldModal && !receiptOrder) {
+        onToggleFullscreen();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFullscreen, onToggleFullscreen, showPaymentModal, customizingProduct, showHeldModal, receiptOrder]);
+
+  // Ensure delivery details stay expanded when Delivery is selected
+  useEffect(() => {
+    if (orderType === 'delivery' || orderType === 'dine_in') {
+      setShowCustomerDetails(true);
+    }
+  }, [orderType]);
+
+  const heldOrders = useMemo(
+    () => orders.filter((o) => o.held && o.status === 'new'),
+    [orders]
+  );
+
+  // Live per-category counts for category tabs: All Menu (38), Starter (8), etc.
+  const categoryCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const p of products) {
+      map.set(p.categoryId, (map.get(p.categoryId) ?? 0) + 1);
+    }
+    return map;
+  }, [products]);
+
+  // Estimated next sequential order number preview for cashier reference
+  const displayOrderNumber = useMemo(() => {
+    if (resumedOrderNumber) return `#${resumedOrderNumber}`;
+    let maxNum = 1000;
+    for (const o of orders) {
+      const match = String(o.orderNumber || '').match(/(\d+)/);
+      if (match) {
+        const parsed = parseInt(match[1], 10);
+        if (Number.isFinite(parsed) && parsed > maxNum) maxNum = parsed;
+      }
+    }
+    return `Next #ET-${maxNum + 1}`;
+  }, [orders, resumedOrderNumber]);
+
+  const filteredProducts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return products.filter((p) => {
+      if (selectedCategoryId !== 'all' && p.categoryId !== selectedCategoryId) return false;
+      if (
+        q &&
+        !p.name.toLowerCase().includes(q) &&
+        !p.categoryName.toLowerCase().includes(q) &&
+        !(p.description || '').toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [products, selectedCategoryId, searchQuery]);
+
+  // Fast O(1) lookup for quantity in cart per product
+  const productQtyMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of cart) {
+      map.set(item.productId, (map.get(item.productId) ?? 0) + item.quantity);
+    }
+    return map;
+  }, [cart]);
+
+  const totals = useMemo(() => {
+    return calculateOrderTotals({
+      items: cart,
+      discountAmount: manualDiscount,
+      deliveryFee: orderType === 'delivery' ? deliveryFee : 0,
+      gstRegistered: publicSettings.gstRegistered,
+    });
+  }, [cart, manualDiscount, orderType, deliveryFee, publicSettings.gstRegistered]);
+
+  const totalTendered = useMemo(
+    () => roundMoney(splitPayments.reduce((s, p) => s + p.amount, 0)),
+    [splitPayments]
+  );
+  const remainingDue = useMemo(
+    () => roundMoney(Math.max(0, totals.total - totalTendered)),
+    [totals.total, totalTendered]
+  );
+
+  const flashAddedFeedback = (productId: string) => {
+    setRecentlyAddedId(productId);
+    window.setTimeout(() => {
+      setRecentlyAddedId((curr) => (curr === productId ? null : curr));
+    }, 450);
+  };
+
+  const quickAddProduct = (product: MenuProduct) => {
+    if (!product.available) {
+      addToast('warning', `${product.name} is currently Sold Out.`);
+      return;
+    }
+    const price = product.channelPrices?.pos ?? product.price;
+    const existingIdx = cart.findIndex(
+      (i) =>
+        i.productId === product.id &&
+        i.addons.length === 0 &&
+        !i.instructions &&
+        i.spiceLevel === (product.spiceLevel ?? 'none')
+    );
+    if (existingIdx >= 0) {
+      setCart((prev) =>
+        prev.map((item, idx) =>
+          idx === existingIdx
+            ? {
+                ...item,
+                quantity: item.quantity + 1,
+                lineTotal: roundMoney((item.quantity + 1) * item.unitPrice),
+              }
+            : item
+        )
+      );
+    } else {
+      setCart((prev) => [
+        ...prev,
+        {
+          lineId: generateId('line'),
+          productId: product.id,
+          productName: product.name,
+          categoryName: product.categoryName,
+          quantity: 1,
+          unitPrice: price,
+          addons: [],
+          spiceLevel: product.spiceLevel ?? 'none',
+          allergens: product.allergens,
+          allergensVerified: product.allergensVerified,
+          gstClassification: product.gstClassification,
+          lineTotal: roundMoney(price),
+        },
+      ]);
+    }
+    flashAddedFeedback(product.id);
+  };
+
+  const decrementProductQuick = (productId: string) => {
+    setCart((prev) => {
+      // Decrement the last matching line for this product
+      for (let i = prev.length - 1; i >= 0; i--) {
+        if (prev[i].productId === productId) {
+          const target = prev[i];
+          if (target.quantity <= 1) {
+            return prev.filter((_, idx) => idx !== i);
+          }
+          return prev.map((item, idx) =>
+            idx === i
+              ? {
+                  ...item,
+                  quantity: item.quantity - 1,
+                  lineTotal: roundMoney((item.quantity - 1) * item.unitPrice),
+                }
+              : item
+          );
+        }
+      }
+      return prev;
+    });
+  };
+
+  const openCustomize = (product: MenuProduct) => {
+    if (!product.available) {
+      addToast('warning', `${product.name} is currently Sold Out.`);
+      return;
+    }
+    setEditingLineId(null);
+    setCustomizingProduct(product);
+    setCustomSpice(product.spiceLevel ?? (product.supportsSpiceSelection ? 'medium' : 'none'));
+    setCustomAddons([]);
+    setCustomInstructions('');
+    setCustomQty(1);
+  };
+
+  const openEditCartItem = (item: OrderItem) => {
+    const matchedProduct = products.find((p) => p.id === item.productId);
+    if (!matchedProduct) {
+      addToast('info', 'Menu product details unavailable for customisation.');
+      return;
+    }
+    setEditingLineId(item.lineId);
+    setCustomizingProduct(matchedProduct);
+    setCustomSpice(item.spiceLevel ?? (matchedProduct.supportsSpiceSelection ? 'medium' : 'none'));
+    setCustomAddons(item.addons || []);
+    setCustomInstructions(item.instructions || '');
+    setCustomQty(item.quantity);
+  };
+
+  const confirmCustomItem = () => {
+    if (!customizingProduct) return;
+    const basePrice = customizingProduct.channelPrices?.pos ?? customizingProduct.price;
+    const addonsSum = customAddons.reduce((s, a) => s + a.price, 0);
+    const unitTotal = roundMoney(basePrice + addonsSum);
+
+    if (editingLineId) {
+      setCart((prev) =>
+        prev.map((item) =>
+          item.lineId === editingLineId
+            ? {
+                ...item,
+                quantity: customQty,
+                unitPrice: unitTotal,
+                addons: customAddons,
+                spiceLevel: customSpice,
+                instructions: customInstructions.trim() || undefined,
+                lineTotal: roundMoney(unitTotal * customQty),
+              }
+            : item
+        )
+      );
+      addToast('success', `Updated ${customizingProduct.name}`);
+    } else {
+      setCart((prev) => [
+        ...prev,
+        {
+          lineId: generateId('line'),
+          productId: customizingProduct.id,
+          productName: customizingProduct.name,
+          categoryName: customizingProduct.categoryName,
+          quantity: customQty,
+          unitPrice: unitTotal,
+          addons: customAddons,
+          spiceLevel: customSpice,
+          instructions: customInstructions.trim() || undefined,
+          allergens: customizingProduct.allergens,
+          allergensVerified: customizingProduct.allergensVerified,
+          gstClassification: customizingProduct.gstClassification,
+          lineTotal: roundMoney(unitTotal * customQty),
+        },
+      ]);
+      flashAddedFeedback(customizingProduct.id);
+    }
+
+    setCustomizingProduct(null);
+    setEditingLineId(null);
+  };
+
+  const updateCartQty = (lineId: string, delta: number) => {
+    setCart((prev) =>
+      prev
+        .map((item) => {
+          if (item.lineId !== lineId) return item;
+          const nextQty = item.quantity + delta;
+          if (nextQty <= 0) return null;
+          return {
+            ...item,
+            quantity: nextQty,
+            lineTotal: roundMoney(nextQty * item.unitPrice),
+          };
+        })
+        .filter((x): x is OrderItem => Boolean(x))
+    );
+  };
+
+  const calculatePosDelivery = async () => {
+    setDeliveryError('');
+    setDeliveryBreakdown('');
+    try {
+      const distNum = parseFloat(manualDistanceKm);
+      const res = await fetch('/api/delivery/calculate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          destinationAddress: deliveryAddress,
+          subtotal: totals.subtotal,
+          source: 'pos',
+          mode: Number.isFinite(distNum) ? 'pos_manual' : 'live',
+          manualDistanceKm: Number.isFinite(distNum) ? distNum : undefined,
+          rules: publicSettings.deliveryConfig,
+        }),
+      });
+      const data = await res.json();
+      if (!data.eligible) {
+        setDeliveryError(data.error || 'Delivery address outside range.');
+        setDeliveryFee(0);
+        return;
+      }
+      setDeliveryFee(Number(data.fee ?? 0));
+      setDeliveryBreakdown(data.breakdown || `Calculated (${data.distanceKm} km)`);
+      if (data.distanceKm != null) setManualDistanceKm(String(data.distanceKm));
+    } catch {
+      setDeliveryError('Could not reach delivery calculation server.');
+    }
+  };
+
+  const handleApplyCoupon = () => {
+    const code = couponInput.trim().toUpperCase();
+    if (!code) return;
+    const match = coupons.find((c) => c.code.toUpperCase() === code);
+    if (!match) {
+      addToast('error', `Coupon "${code}" not found.`);
+      return;
+    }
+    const check = evaluateCoupon(match, totals.subtotal, deliveryFee, 'pos');
+    if (!check.valid) {
+      addToast('error', check.reason || 'Coupon invalid.');
+      return;
+    }
+    setAppliedCouponCode(match.code);
+    if (check.freeDelivery) setDeliveryFee(0);
+    setManualDiscount(check.discount);
+    addToast('success', `Coupon ${match.code} applied.`);
+  };
+
+  const resetCart = () => {
+    setCart([]);
+    setCustomerName('');
+    setCustomerPhone('');
+    setCustomerEmail('');
+    setOrderNotes('');
+    setDeliveryAddress('');
+    setManualDistanceKm('');
+    setDeliveryFee(0);
+    setDeliveryBreakdown('');
+    setDeliveryError('');
+    setCouponInput('');
+    setAppliedCouponCode('');
+    setManualDiscount(0);
+    setSplitPayments([]);
+    setSplitWays(1);
+    setResumedOrderNumber(null);
+    setIdempotencyKey(generateId('pos'));
+  };
+
+  const handleHoldOrder = async () => {
+    if (cart.length === 0 || !userAccount) return;
+    setSubmitting(true);
+    try {
+      const table = tables.find((t) => t.id === selectedTableId);
+      const res = await createOrderAtomic({
+        environment,
+        source: 'pos',
+        orderType,
+        items: cart,
+        discountAmount: manualDiscount,
+        couponCode: appliedCouponCode || undefined,
+        deliveryFee: orderType === 'delivery' ? deliveryFee : 0,
+        deliveryAddress: orderType === 'delivery' ? deliveryAddress : undefined,
+        deliveryDistanceKm: orderType === 'delivery' && manualDistanceKm ? Number(manualDistanceKm) : undefined,
+        gstRegistered: publicSettings.gstRegistered,
+        tableId: orderType === 'dine_in' ? table?.id : undefined,
+        tableNumber: orderType === 'dine_in' ? table?.tableNumber : undefined,
+        customerName: customerName || undefined,
+        customerPhone: customerPhone || undefined,
+        customerEmail: customerEmail || undefined,
+        notes: orderNotes || undefined,
+        held: true,
+        idempotencyKey,
+        actor: userAccount,
+      });
+      addToast('info', `Order #${res.orderNumber} placed on hold.`);
+      resetCart();
+      setMobileTicketOpen(false);
+    } catch (err) {
+      let msg = 'Failed to hold order.';
+      if (err instanceof Error) {
+        try {
+          msg = JSON.parse(err.message)?.error || err.message;
+        } catch {
+          msg = err.message;
+        }
+      }
+      addToast('error', msg);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const openPaymentFlow = () => {
+    if (cart.length === 0) {
+      addToast('warning', 'Add at least one menu item first.');
+      return;
+    }
+    if (orderType === 'delivery' && !deliveryAddress.trim()) {
+      addToast('warning', 'Enter a delivery address before checkout.');
+      return;
+    }
+    setSplitPayments([]);
+    setActivePayMethod('cash');
+    setActivePayAmount(totals.total.toFixed(2));
+    setCashReceivedInput(totals.total.toFixed(2));
+    setPaymentRefInput('');
+    setShowPaymentModal(true);
+  };
+
+  const addSplitTender = () => {
+    const amt = roundMoney(parseFloat(activePayAmount));
+    if (!Number.isFinite(amt) || amt <= 0) return;
+    const capped = Math.min(amt, remainingDue);
+    if (capped <= 0) return;
+
+    const cashRec =
+      activePayMethod === 'cash'
+        ? roundMoney(parseFloat(cashReceivedInput) || capped)
+        : undefined;
+
+    setSplitPayments((prev) => [
+      ...prev,
+      {
+        id: generateId('sp'),
+        method: activePayMethod,
+        amount: capped,
+        cashReceived: cashRec,
+        reference: paymentRefInput.trim() || undefined,
+      },
+    ]);
+    const nextRem = roundMoney(Math.max(0, remainingDue - capped));
+    setActivePayAmount(nextRem.toFixed(2));
+    setCashReceivedInput(nextRem.toFixed(2));
+    setPaymentRefInput('');
+  };
+
+  const finalizeOrder = async (payLater = false) => {
+    if (submitting || !userAccount) return;
+    setSubmitting(true);
+    try {
+      const table = tables.find((t) => t.id === selectedTableId);
+      const { orderId, orderNumber, total } = await createOrderAtomic({
+        environment,
+        source: 'pos',
+        orderType,
+        items: cart,
+        discountAmount: manualDiscount,
+        couponCode: appliedCouponCode || undefined,
+        deliveryFee: orderType === 'delivery' ? deliveryFee : 0,
+        deliveryAddress: orderType === 'delivery' ? deliveryAddress : undefined,
+        deliveryDistanceKm: orderType === 'delivery' && manualDistanceKm ? Number(manualDistanceKm) : undefined,
+        gstRegistered: publicSettings.gstRegistered,
+        tableId: orderType === 'dine_in' ? table?.id : undefined,
+        tableNumber: orderType === 'dine_in' ? table?.tableNumber : undefined,
+        customerName: customerName || undefined,
+        customerPhone: customerPhone || undefined,
+        customerEmail: customerEmail || undefined,
+        notes: orderNotes || undefined,
+        held: false,
+        idempotencyKey,
+        actor: userAccount,
+      });
+
+      const tendersToProcess: SplitPaymentRow[] = payLater
+        ? []
+        : splitPayments.length > 0
+        ? splitPayments
+        : [
+            {
+              id: generateId('sp'),
+              method: activePayMethod,
+              amount: total,
+              cashReceived:
+                activePayMethod === 'cash'
+                  ? roundMoney(parseFloat(cashReceivedInput) || total)
+                  : undefined,
+              reference: paymentRefInput.trim() || undefined,
+            },
+          ];
+
+      let runningPaid = 0;
+      const baseOrderObj: Order = {
+        id: orderId,
+        orderNumber,
+        environment,
+        source: 'pos',
+        orderType,
+        status: 'new',
+        paymentStatus: 'unpaid',
+        tableId: table?.id,
+        tableNumber: table?.tableNumber,
+        customerName: customerName || undefined,
+        customerPhone: customerPhone || undefined,
+        customerEmail: customerEmail || undefined,
+        deliveryAddress: orderType === 'delivery' ? deliveryAddress : undefined,
+        deliveryDistanceKm: orderType === 'delivery' && manualDistanceKm ? Number(manualDistanceKm) : undefined,
+        deliveryFee: totals.deliveryFee,
+        items: cart,
+        subtotal: totals.subtotal,
+        discountAmount: totals.discountAmount,
+        couponCode: appliedCouponCode || undefined,
+        gstAmount: totals.gstAmount,
+        total,
+        paidAmount: 0,
+        refundedAmount: 0,
+        notes: orderNotes || undefined,
+        idempotencyKey,
+        statusHistory: [],
+      };
+
+      for (const tender of tendersToProcess) {
+        await recordOrderPayment({
+          order: { ...baseOrderObj, paidAmount: runningPaid },
+          method: tender.method,
+          amount: tender.amount,
+          cashReceived: tender.cashReceived,
+          reference: tender.reference,
+          actor: userAccount,
+          idempotencyKey: `${idempotencyKey}_${tender.id}`,
+        });
+        runningPaid = roundMoney(runningPaid + tender.amount);
+      }
+
+      const finalOrderForReceipt: Order = {
+        ...baseOrderObj,
+        paidAmount: runningPaid,
+        paymentStatus:
+          runningPaid >= roundMoney(total - 0.01)
+            ? 'paid'
+            : runningPaid > 0
+            ? 'partially_paid'
+            : 'unpaid',
+      };
+
+      setShowPaymentModal(false);
+      setMobileTicketOpen(false);
+      setReceiptOrder(finalOrderForReceipt);
+      addToast('success', `Order #${orderNumber} sent to Kitchen Display!`);
+      resetCart();
+    } catch (err) {
+      let msg = 'Checkout failed.';
+      if (err instanceof Error) {
+        try {
+          msg = JSON.parse(err.message)?.error || err.message;
+        } catch {
+          msg = err.message;
+        }
+      }
+      addToast('error', msg);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleToggleFullscreen = () => {
+    if (!onToggleFullscreen) return;
+    onToggleFullscreen();
+    // Attempt native fullscreen where allowed (silently ignored in sandboxed iframes)
+    try {
+      if (!isFullscreen && document.documentElement.requestFullscreen) {
+        document.documentElement.requestFullscreen().catch(() => {});
+      } else if (isFullscreen && document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
+    } catch {
+      // Viewport fullscreen mode already handled by React shell
+    }
+  };
+
+  const cashChangePreview = useMemo(() => {
+    const target = parseFloat(activePayAmount) || remainingDue;
+    const rec = parseFloat(cashReceivedInput) || 0;
+    return roundMoney(Math.max(0, rec - target));
+  }, [activePayAmount, remainingDue, cashReceivedInput]);
+
+  const totalTicketItems = useMemo(
+    () => cart.reduce((s, i) => s + i.quantity, 0),
+    [cart]
+  );
+
+  const customPreviewTotal = useMemo(() => {
+    if (!customizingProduct) return 0;
+    const base = customizingProduct.channelPrices?.pos ?? customizingProduct.price;
+    const addonsSum = customAddons.reduce((s, a) => s + a.price, 0);
+    return roundMoney((base + addonsSum) * customQty);
+  }, [customizingProduct, customAddons, customQty]);
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 lg:gap-4">
+      {/* ====================================================================
+          CENTRE SECTION: Search, Held Orders, Category Nav & Scrollable Grid
+         ==================================================================== */}
+      <section className="flex-1 min-w-0 lg:min-h-0 flex flex-col rounded-2xl border border-slate-200/90 bg-white shadow-xs">
+        {/* Sticky Search + Controls + Touchscreen Category Bar */}
+        <div
+          className={`shrink-0 border-b border-slate-200 bg-[#FFF8ED] rounded-t-2xl p-3 sm:p-3.5 space-y-3 z-20 ${
+            isFullscreen ? 'sticky top-0 lg:static' : 'sticky top-14 sm:top-16 lg:static'
+          }`}
+        >
+          {/* Row 1: Sidebar / Search / Held Orders / Full-Screen POS */}
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Desktop Quick Sidebar Collapse Toggle */}
+            {!isFullscreen && onToggleSidebar && (
+              <button
+                type="button"
+                onClick={onToggleSidebar}
+                className="hidden lg:inline-flex items-center justify-center h-11 w-11 shrink-0 rounded-xl border border-slate-300 bg-white text-[#0D1729] hover:bg-slate-50 transition"
+                title={sidebarCollapsed ? 'Expand navigation sidebar' : 'Collapse navigation sidebar'}
+                aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              >
+                {sidebarCollapsed ? (
+                  <PanelLeftOpen className="h-5 w-5" />
+                ) : (
+                  <PanelLeftClose className="h-5 w-5" />
+                )}
+              </button>
+            )}
+
+            {/* Product Search Input */}
+            <div className="relative flex-1 min-w-[180px]">
+              <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={`Search all ${products.length} menu items...`}
+                aria-label="Search POS menu items"
+                className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-10 py-2.5 text-sm font-medium text-[#0D1729] placeholder:text-slate-400 outline-none focus:border-[#0D1729] focus:ring-2 focus:ring-[#FFC107]/40"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 h-8 w-8 rounded-lg flex items-center justify-center text-slate-400 hover:bg-slate-100 hover:text-[#0D1729]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+
+            {/* Held Orders Button */}
+            <button
+              type="button"
+              onClick={() => setShowHeldModal(true)}
+              className="inline-flex items-center justify-center gap-2 min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs sm:text-sm font-bold text-[#0D1729] hover:bg-slate-50 whitespace-nowrap shrink-0 transition"
+            >
+              <PlayCircle className="h-4 w-4 text-[#0D1729]" />
+              <span>Held</span>
+              <span
+                className={`min-w-[22px] h-5 px-1.5 rounded-md font-mono text-xs font-extrabold inline-flex items-center justify-center tabular-nums ${
+                  heldOrders.length > 0
+                    ? 'bg-[#FFC107] text-[#0D1729]'
+                    : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {heldOrders.length}
+              </span>
+            </button>
+
+            {/* Full-Screen POS Toggle */}
+            {onToggleFullscreen && (
+              <button
+                type="button"
+                onClick={handleToggleFullscreen}
+                className={`inline-flex items-center justify-center gap-1.5 min-h-[44px] rounded-xl px-3.5 py-2 text-xs sm:text-sm font-bold whitespace-nowrap shrink-0 transition ${
+                  isFullscreen
+                    ? 'bg-[#0D1729] text-[#FFC107] hover:bg-[#132347]'
+                    : 'border border-slate-300 bg-white text-[#0D1729] hover:bg-slate-50'
+                }`}
+                title={isFullscreen ? 'Exit Full-Screen POS Mode' : 'Enter Full-Screen POS Mode'}
+              >
+                {isFullscreen ? (
+                  <>
+                    <Minimize2 className="h-4 w-4" />
+                    <span className="hidden sm:inline">Exit Full Screen</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="h-4 w-4" />
+                    <span className="hidden sm:inline">Full Screen</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+
+          {/* Row 2: Large Touchscreen Category Navigation Buttons */}
+          <div
+            role="tablist"
+            aria-label="POS menu categories"
+            className="flex items-center gap-2 overflow-x-auto no-scrollbar ios-scroll pb-0.5"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={selectedCategoryId === 'all'}
+              onClick={() => setSelectedCategoryId('all')}
+              className={`min-h-[44px] rounded-xl px-4 py-2 text-xs sm:text-sm font-bold transition whitespace-nowrap shrink-0 flex items-center gap-2 ${
+                selectedCategoryId === 'all'
+                  ? 'bg-[#0D1729] text-[#FFC107] shadow-xs'
+                  : 'bg-white border border-slate-200 text-[#0D1729] hover:border-[#0D1729]/40 hover:bg-slate-50'
+              }`}
+            >
+              <span>All Menu</span>
+              <span
+                className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] font-extrabold tabular-nums ${
+                  selectedCategoryId === 'all'
+                    ? 'bg-[#FFC107] text-[#0D1729]'
+                    : 'bg-[#FFF8ED] text-[#0D1729]'
+                }`}
+              >
+                {products.length}
+              </span>
+            </button>
+
+            {categories.map((cat) => {
+              const count = categoryCounts.get(cat.id) ?? 0;
+              const isActive = selectedCategoryId === cat.id;
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => setSelectedCategoryId(cat.id)}
+                  className={`min-h-[44px] rounded-xl px-4 py-2 text-xs sm:text-sm font-bold transition whitespace-nowrap shrink-0 flex items-center gap-2 ${
+                    isActive
+                      ? 'bg-[#0D1729] text-[#FFC107] shadow-xs'
+                      : 'bg-white border border-slate-200 text-[#0D1729] hover:border-[#0D1729]/40 hover:bg-slate-50'
+                  }`}
+                >
+                  <span>{cat.name}</span>
+                  <span
+                    className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] font-extrabold tabular-nums ${
+                      isActive
+                        ? 'bg-[#FFC107] text-[#0D1729]'
+                        : 'bg-[#FFF8ED] text-[#0D1729]'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Independently Scrollable Product Grid Viewport
+            CRITICAL: Scroll container is a block/container-query wrapper around a SEPARATE CSS Grid child.
+            Never combine `flex-1 overflow-y-auto` and `grid` on the same node, which compresses grid rows. */}
+        <div className="@container flex-1 min-h-0 lg:overflow-y-auto ios-scroll p-3 sm:p-4 bg-[#FFF8ED]/55 rounded-b-2xl">
+          {filteredProducts.length === 0 ? (
+            <div className="py-16 px-6 text-center bg-white rounded-2xl border border-dashed border-slate-300">
+              <Utensils className="h-9 w-9 mx-auto text-slate-300 mb-2" />
+              <p className="font-display text-base font-bold text-[#0D1729]">No matching menu items</p>
+              <p className="text-sm text-slate-500 mt-1">
+                Try a different search term or switch back to All Menu.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setSelectedCategoryId('all');
+                }}
+                className="mt-4 min-h-[44px] rounded-xl bg-[#FFC107] px-5 py-2.5 text-sm font-bold text-[#0D1729] hover:bg-[#F59E0B]"
+              >
+                Show All {products.length} Items
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 @[520px]:grid-cols-3 @[740px]:grid-cols-4 gap-3 sm:gap-3.5 items-stretch">
+              {filteredProducts.map((product) => {
+                const posPrice = product.channelPrices?.pos ?? product.price;
+                const qtyInTicket = productQtyMap.get(product.id) ?? 0;
+                const isJustAdded = recentlyAddedId === product.id;
+                const isSpicy = Boolean(product.isHot || product.spiceLevel === 'hot');
+
+                return (
+                  <article
+                    key={product.id}
+                    className={`flex flex-col min-h-[240px] shrink-0 rounded-2xl border bg-white transition-shadow ${
+                      !product.available
+                        ? 'border-slate-200 bg-slate-50/90 opacity-75'
+                        : isJustAdded
+                        ? 'border-[#FFC107] ring-2 ring-[#FFC107] shadow-md'
+                        : qtyInTicket > 0
+                        ? 'border-[#0D1729] ring-2 ring-[#FFC107]/80 shadow-sm'
+                        : 'border-slate-200 hover:border-[#0D1729]/50 hover:shadow-md'
+                    }`}
+                  >
+                    {/* Entire Upper Card Clickable for Instant Quick Ordering */}
+                    <button
+                      type="button"
+                      onClick={() => quickAddProduct(product)}
+                      disabled={!product.available}
+                      className="group flex flex-col flex-1 text-left focus:outline-none disabled:cursor-not-allowed"
+                    >
+                      {/* Fixed 4:3 Food Photograph — shrink-0 prevents vertical compression */}
+                      <div className="relative aspect-[4/3] w-full shrink-0 overflow-hidden rounded-t-2xl bg-[#FFF8ED]">
+                        {product.imageUrl ? (
+                          <img
+                            src={product.imageUrl}
+                            alt={product.imageAlt || product.name}
+                            loading="lazy"
+                            decoding="async"
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <div className="h-full w-full flex items-center justify-center bg-[#FFF8ED] text-[#0D1729]/30">
+                            <Utensils className="h-8 w-8" />
+                          </div>
+                        )}
+
+                        {/* Subtle top scrim for crisp badge contrast */}
+                        <div className="pointer-events-none absolute inset-x-0 top-0 h-12 bg-gradient-to-b from-[#0D1729]/65 to-transparent" />
+
+                        {/* Category Badge */}
+                        <span className="absolute top-2 left-2 rounded-md bg-[#0D1729]/90 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[#FFC107] max-w-[66%] truncate shadow-xs">
+                          {product.categoryName}
+                        </span>
+
+                        {/* Top-Right Indicators: Spicy + Selected Quantity */}
+                        <div className="absolute top-2 right-2 flex items-center gap-1">
+                          {isSpicy && (
+                            <span
+                              className="inline-flex items-center gap-0.5 rounded-md bg-[#B91C1C] px-1.5 py-0.5 text-[10px] font-bold text-white shadow-xs"
+                              title="Spicy dish"
+                            >
+                              <Flame className="h-3 w-3 fill-current" />
+                              <span className="hidden sm:inline">Spicy</span>
+                            </span>
+                          )}
+                          {qtyInTicket > 0 && (
+                            <span className="rounded-md bg-[#FFC107] px-2 py-0.5 font-mono text-xs font-black text-[#0D1729] tabular-nums shadow-sm border border-[#0D1729]/15">
+                              ×{qtyInTicket}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Brief tactile added confirmation pill */}
+                        {isJustAdded && (
+                          <div className="pointer-events-none absolute inset-x-2 bottom-2 flex justify-center">
+                            <span className="inline-flex items-center gap-1 rounded-lg bg-[#0D1729]/95 px-2.5 py-1 text-[11px] font-extrabold text-[#FFC107] shadow-md">
+                              <Check className="h-3.5 w-3.5" /> Added to Order
+                            </span>
+                          </div>
+                        )}
+
+                        {/* Sold Out Overlay */}
+                        {!product.available && (
+                          <div className="absolute inset-0 bg-[#0D1729]/60 flex items-center justify-center p-2">
+                            <span className="rounded-lg bg-white px-3 py-1 text-xs font-extrabold uppercase tracking-wider text-[#B91C1C] shadow">
+                              Sold Out
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Product Title, Price & Availability */}
+                      <div className="p-2.5 sm:p-3 flex-1 flex flex-col justify-between gap-2">
+                        <h3 className="font-display text-[13px] sm:text-[15px] font-bold text-[#0D1729] leading-snug line-clamp-2 min-h-[2.45rem]">
+                          {product.name}
+                        </h3>
+
+                        <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                          <span className="font-mono text-base sm:text-[17px] font-extrabold text-[#0D1729] tabular-nums">
+                            {formatAUD(posPrice)}
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 text-[11px] font-bold whitespace-nowrap ${
+                              product.available ? 'text-emerald-700' : 'text-[#B91C1C]'
+                            }`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                                product.available ? 'bg-emerald-500' : 'bg-[#B91C1C]'
+                              }`}
+                            />
+                            {product.available ? 'Available' : 'Sold Out'}
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+
+                    {/* Bottom Touchscreen Action Controls (min 44px height) */}
+                    <div className="px-2.5 pb-2.5 pt-0.5 flex items-center gap-1.5 shrink-0">
+                      {!product.available ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="w-full min-h-[44px] rounded-xl bg-slate-200 text-slate-500 text-xs font-bold cursor-not-allowed"
+                        >
+                          Unavailable
+                        </button>
+                      ) : qtyInTicket === 0 ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => quickAddProduct(product)}
+                            className="flex-1 min-h-[44px] rounded-xl bg-[#FFC107] hover:bg-[#F59E0B] active:bg-[#E0A800] text-[#0D1729] text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-1.5 shadow-xs transition-colors"
+                          >
+                            <Plus className="h-4 w-4 stroke-[2.5]" />
+                            <span>Add</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openCustomize(product)}
+                            title="Customise spice & add-ons"
+                            aria-label={`Customise ${product.name}`}
+                            className="h-11 w-11 shrink-0 rounded-xl border border-slate-200 bg-[#FFF8ED] text-[#0D1729] hover:border-[#0D1729] hover:bg-[#FFC107]/25 flex items-center justify-center transition-colors"
+                          >
+                            <SlidersHorizontal className="h-4 w-4" />
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <div className="flex-1 min-h-[44px] flex items-center justify-between rounded-xl border-2 border-[#0D1729] bg-[#FFF8ED] px-1">
+                            <button
+                              type="button"
+                              onClick={() => decrementProductQuick(product.id)}
+                              aria-label={`Remove one ${product.name}`}
+                              className="h-9 w-9 rounded-lg bg-white text-[#0D1729] hover:bg-slate-100 active:bg-slate-200 flex items-center justify-center border border-slate-200"
+                            >
+                              <Minus className="h-4 w-4 stroke-[2.5]" />
+                            </button>
+                            <span className="font-mono text-sm font-black text-[#0D1729] tabular-nums px-1">
+                              {qtyInTicket}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => quickAddProduct(product)}
+                              aria-label={`Add one more ${product.name}`}
+                              className="h-9 w-9 rounded-lg bg-[#FFC107] text-[#0D1729] hover:bg-[#F59E0B] flex items-center justify-center"
+                            >
+                              <Plus className="h-4 w-4 stroke-[2.5]" />
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => openCustomize(product)}
+                            title="Customise spice & add-ons"
+                            aria-label={`Customise ${product.name}`}
+                            className="h-11 w-11 shrink-0 rounded-xl border border-slate-200 bg-white text-[#0D1729] hover:border-[#0D1729] hover:bg-[#FFF8ED] flex items-center justify-center transition-colors"
+                          >
+                            <SlidersHorizontal className="h-4 w-4" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* ====================================================================
+          MOBILE & PORTRAIT IPAD STICKY EXPANDABLE ORDER LAUNCH BAR (< lg)
+         ==================================================================== */}
+      <div
+        className={`lg:hidden fixed inset-x-3 z-30 ${
+          isFullscreen
+            ? 'bottom-[calc(0.75rem+env(safe-area-inset-bottom))]'
+            : 'bottom-[calc(4.4rem+env(safe-area-inset-bottom))]'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => setMobileTicketOpen(true)}
+          className="w-full min-h-[56px] flex items-center justify-between gap-3 rounded-2xl bg-[#0D1729] px-4 py-3 text-white shadow-xl border-2 border-[#FFC107]/60 active:scale-[0.99] transition"
+        >
+          <span className="flex items-center gap-3 min-w-0">
+            <span className="h-8 min-w-[32px] px-2 rounded-xl bg-[#FFC107] text-[#0D1729] font-mono text-sm font-black flex items-center justify-center tabular-nums">
+              {totalTicketItems}
+            </span>
+            <span className="text-left min-w-0">
+              <span className="block font-display text-sm font-bold truncate">
+                {totalTicketItems === 0 ? 'Current Order' : 'View Order & Proceed to Payment'}
+              </span>
+              <span className="block text-[11px] text-slate-300 truncate">
+                {displayOrderNumber} · {orderType === 'dine_in' ? 'Dine-In' : orderType === 'delivery' ? 'Delivery' : 'Pickup'}
+              </span>
+            </span>
+          </span>
+          <span className="font-mono text-base font-extrabold text-[#FFC107] tabular-nums shrink-0">
+            {formatAUD(totals.total)}
+          </span>
+        </button>
+      </div>
+
+      {/* ====================================================================
+          RIGHT SECTION: Sticky Current Order Panel (Desktop & Landscape iPad)
+                         Expandable Full-Screen Sheet (Portrait iPad & Mobile)
+         ==================================================================== */}
+      <aside
+        aria-label="Current POS order"
+        className={`${
+          mobileTicketOpen
+            ? 'fixed inset-0 z-50 flex flex-col bg-white h-[100dvh] pt-safe pb-safe'
+            : 'hidden'
+        } lg:static lg:z-auto lg:flex lg:w-[335px] xl:w-[385px] 2xl:w-[410px] lg:h-full lg:min-h-0 shrink-0 flex-col lg:rounded-2xl lg:border lg:border-slate-200/90 bg-white lg:shadow-xs overflow-hidden`}
+      >
+        {/* Order Header & Order Type Tabs */}
+        <div className="p-3.5 border-b border-slate-200 bg-[#0D1729] text-white space-y-3 shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="h-8 w-8 rounded-lg bg-[#FFC107] text-[#0D1729] flex items-center justify-center shrink-0">
+                <ShoppingCart className="h-4 w-4 stroke-[2.5]" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="font-display text-sm sm:text-base font-bold leading-tight truncate">
+                  Current Order ({totalTicketItems})
+                </h2>
+                <p className="font-mono text-[11px] text-[#FFC107] truncate">
+                  {displayOrderNumber}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setMobileTicketOpen(false)}
+              className="lg:hidden h-10 w-10 rounded-xl bg-white/10 flex items-center justify-center text-white hover:bg-white/20 shrink-0"
+              aria-label="Close order panel"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+
+          {/* Dine-In / Pickup / Delivery Selector (44px touch targets) */}
+          <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[#162544] p-1">
+            {([
+              ['dine_in', 'Dine-In', Utensils],
+              ['pickup', 'Pickup', ShoppingCart],
+              ['delivery', 'Delivery', Truck],
+            ] as const).map(([type, label, Icon]) => (
+              <button
+                key={type}
+                type="button"
+                onClick={() => setOrderType(type)}
+                className={`min-h-[44px] flex items-center justify-center gap-1.5 rounded-lg text-xs font-extrabold transition ${
+                  orderType === type
+                    ? 'bg-[#FFC107] text-[#0D1729] shadow-xs'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Collapsible Customer / Table / Delivery Details */}
+        <div className="border-b border-slate-200 bg-[#FFF8ED] shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowCustomerDetails((v) => !v)}
+            className="w-full min-h-[40px] px-3.5 py-2 flex items-center justify-between text-xs font-bold text-[#0D1729] hover:bg-[#FFC107]/15 transition-colors"
+          >
+            <span className="flex items-center gap-2 truncate">
+              <User className="h-3.5 w-3.5 text-[#0D1729] shrink-0" />
+              <span className="truncate">
+                {customerName
+                  ? `${customerName}${customerPhone ? ` · ${customerPhone}` : ''}`
+                  : orderType === 'delivery'
+                  ? 'Customer & Delivery Address'
+                  : orderType === 'dine_in'
+                  ? 'Table & Customer Details'
+                  : 'Customer Details (Optional)'}
+              </span>
+            </span>
+            {showCustomerDetails ? (
+              <ChevronUp className="h-4 w-4 shrink-0 text-slate-500" />
+            ) : (
+              <ChevronDown className="h-4 w-4 shrink-0 text-slate-500" />
+            )}
+          </button>
+
+          {showCustomerDetails && (
+            <div className="px-3.5 pb-3 space-y-2 text-xs">
+              {orderType === 'dine_in' && (
+                <select
+                  value={selectedTableId}
+                  onChange={(e) => setSelectedTableId(e.target.value)}
+                  className="w-full min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-[#0D1729]"
+                >
+                  <option value="">Select Table (Optional)</option>
+                  {tables.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      Table {t.tableNumber} ({t.capacity} seats · {t.status})
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  placeholder="Customer name"
+                  className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs outline-none focus:border-[#0D1729]"
+                />
+                <input
+                  type="tel"
+                  value={customerPhone}
+                  onChange={(e) => setCustomerPhone(e.target.value)}
+                  placeholder="Phone number"
+                  className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs outline-none focus:border-[#0D1729]"
+                />
+              </div>
+
+              {orderType === 'delivery' && (
+                <div className="space-y-1.5 rounded-xl border border-slate-200 bg-white p-2.5">
+                  <input
+                    type="text"
+                    value={deliveryAddress}
+                    onChange={(e) => setDeliveryAddress(e.target.value)}
+                    placeholder="Delivery street address, suburb, QLD"
+                    className="w-full min-h-[38px] rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs outline-none focus:border-[#0D1729]"
+                  />
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      value={manualDistanceKm}
+                      onChange={(e) => setManualDistanceKm(e.target.value)}
+                      placeholder="Driving km (optional)"
+                      className="flex-1 min-h-[38px] rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs tabular-nums"
+                    />
+                    <button
+                      type="button"
+                      onClick={calculatePosDelivery}
+                      className="min-h-[38px] rounded-lg bg-[#0D1729] px-3 py-1.5 text-xs font-bold text-[#FFC107] hover:bg-[#162544] whitespace-nowrap"
+                    >
+                      Calc Fee
+                    </button>
+                  </div>
+                  {deliveryBreakdown && (
+                    <p className="text-[11px] font-medium text-emerald-700">{deliveryBreakdown}</p>
+                  )}
+                  {deliveryError && (
+                    <p className="text-[11px] font-medium text-red-600">{deliveryError}</p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Scrollable Selected Products List */}
+        <div className="flex-1 min-h-0 overflow-y-auto ios-scroll divide-y divide-slate-100 px-3.5 py-2">
+          {cart.length === 0 ? (
+            <div className="h-full min-h-[160px] flex flex-col items-center justify-center text-center text-slate-400 py-8 px-4">
+              <div className="h-12 w-12 rounded-2xl bg-[#FFF8ED] flex items-center justify-center mb-2.5">
+                <ShoppingCart className="h-6 w-6 text-[#0D1729]/40" />
+              </div>
+              <p className="font-display text-sm font-bold text-[#0D1729]">No items added yet</p>
+              <p className="text-xs text-slate-500 mt-1">
+                Tap any menu card on the left for instant ordering.
+              </p>
+            </div>
+          ) : (
+            cart.map((item) => (
+              <div key={item.lineId} className="py-2.5 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <p className="font-display text-sm font-bold text-[#0D1729] leading-snug">
+                      {item.productName}
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      {formatAUD(item.unitPrice)} each
+                      {item.spiceLevel && item.spiceLevel !== 'none' ? ` · ${item.spiceLevel} spice` : ''}
+                    </p>
+                    {item.addons.length > 0 && (
+                      <p className="text-[11px] text-slate-600">
+                        + {item.addons.map((a) => a.name).join(', ')}
+                      </p>
+                    )}
+                    {item.instructions && (
+                      <p className="text-[11px] italic text-amber-800">Note: {item.instructions}</p>
+                    )}
+                  </div>
+                  <span className="font-mono text-sm font-extrabold text-[#0D1729] tabular-nums shrink-0">
+                    {formatAUD(item.lineTotal)}
+                  </span>
+                </div>
+
+                {/* Line Item Touchscreen Controls: Qty, Customise, Remove */}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => updateCartQty(item.lineId, -1)}
+                      aria-label={`Decrease ${item.productName}`}
+                      className="h-9 w-9 flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-[#0D1729] hover:bg-slate-200"
+                    >
+                      <Minus className="h-3.5 w-3.5" />
+                    </button>
+                    <span className="w-7 text-center font-mono text-sm font-extrabold text-[#0D1729] tabular-nums">
+                      {item.quantity}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => updateCartQty(item.lineId, 1)}
+                      aria-label={`Increase ${item.productName}`}
+                      className="h-9 w-9 flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-[#0D1729] hover:bg-slate-200"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => openEditCartItem(item)}
+                      className="h-9 px-2.5 rounded-lg border border-slate-200 bg-[#FFF8ED] text-[11px] font-bold text-[#0D1729] hover:bg-[#FFC107]/30 inline-flex items-center gap-1"
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                      Customise
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCart((p) => p.filter((x) => x.lineId !== item.lineId))}
+                      aria-label={`Remove ${item.productName}`}
+                      className="h-9 w-9 rounded-lg border border-slate-200 text-slate-400 hover:border-red-200 hover:bg-red-50 hover:text-red-600 flex items-center justify-center"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        {/* Totals, Discounts, Notes & Action Buttons */}
+        <div className="border-t border-slate-200 bg-[#FFF8ED] p-3.5 space-y-2.5 shrink-0">
+          {/* Expandable Discount / Coupon / Kitchen Notes Toggle */}
+          <div className="flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() => setShowDiscountRow((v) => !v)}
+              className="text-xs font-bold text-[#0D1729] inline-flex items-center gap-1.5 hover:underline"
+            >
+              <Tag className="h-3.5 w-3.5" />
+              {showDiscountRow ? 'Hide Discount & Notes' : 'Add Discount, Coupon or Notes'}
+              {(totals.discountAmount > 0 || orderNotes) && (
+                <span className="rounded bg-[#FFC107] px-1.5 py-0.5 text-[10px] font-extrabold">
+                  Active
+                </span>
+              )}
+            </button>
+          </div>
+
+          {showDiscountRow && (
+            <div className="space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={couponInput}
+                    onChange={(e) => setCouponInput(e.target.value)}
+                    placeholder="Coupon code"
+                    className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs uppercase"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleApplyCoupon}
+                    className="h-[38px] w-[38px] shrink-0 rounded-lg border border-slate-300 bg-white flex items-center justify-center hover:bg-slate-100"
+                    title="Apply Coupon"
+                  >
+                    <Tag className="h-3.5 w-3.5 text-[#0D1729]" />
+                  </button>
+                </div>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.5"
+                  value={manualDiscount || ''}
+                  onChange={(e) => setManualDiscount(Math.max(0, parseFloat(e.target.value) || 0))}
+                  placeholder="Discount ($ AUD)"
+                  className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs tabular-nums"
+                />
+              </div>
+              <input
+                type="text"
+                value={orderNotes}
+                onChange={(e) => setOrderNotes(e.target.value)}
+                placeholder="Kitchen / order notes..."
+                className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+              />
+            </div>
+          )}
+
+          {/* Price Breakdown */}
+          <div className="space-y-1 text-xs">
+            <div className="flex justify-between text-slate-600">
+              <span>Subtotal</span>
+              <span className="font-mono font-semibold tabular-nums">{formatAUD(totals.subtotal)}</span>
+            </div>
+            {totals.discountAmount > 0 && (
+              <div className="flex justify-between text-emerald-700 font-semibold">
+                <span>Discount{appliedCouponCode ? ` (${appliedCouponCode})` : ''}</span>
+                <span className="font-mono tabular-nums">-{formatAUD(totals.discountAmount)}</span>
+              </div>
+            )}
+            {orderType === 'delivery' && (
+              <div className="flex justify-between text-slate-600">
+                <span>Delivery Charge</span>
+                <span className="font-mono font-semibold tabular-nums">{formatAUD(totals.deliveryFee)}</span>
+              </div>
+            )}
+            {publicSettings.gstRegistered && (
+              <div className="flex justify-between text-slate-500">
+                <span>Applicable GST (10% incl.)</span>
+                <span className="font-mono tabular-nums">{formatAUD(totals.gstAmount)}</span>
+              </div>
+            )}
+            <div className="flex justify-between items-baseline text-base sm:text-lg font-extrabold text-[#0D1729] pt-1.5 border-t border-slate-300">
+              <span>Total (AUD)</span>
+              <span className="font-mono tabular-nums">{formatAUD(totals.total)}</span>
+            </div>
+          </div>
+
+          {/* Primary Touchscreen Order Actions: Hold, Clear & Proceed to Payment */}
+          <div className="space-y-2 pt-0.5">
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={cart.length === 0 || submitting}
+                onClick={handleHoldOrder}
+                className="min-h-[44px] flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-[#0D1729] hover:bg-slate-100 disabled:opacity-40 transition"
+              >
+                <PauseCircle className="h-4 w-4" />
+                Hold Order
+              </button>
+              <button
+                type="button"
+                disabled={cart.length === 0 || submitting}
+                onClick={resetCart}
+                className="min-h-[44px] flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-50 hover:border-red-200 disabled:opacity-40 transition"
+              >
+                <RotateCcw className="h-4 w-4" />
+                Clear Order
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={cart.length === 0 || submitting}
+              onClick={openPaymentFlow}
+              className="w-full min-h-[48px] flex items-center justify-center gap-2 rounded-xl bg-[#FFC107] hover:bg-[#F59E0B] active:bg-[#E0A800] px-4 py-3 text-sm sm:text-base font-extrabold text-[#0D1729] shadow-sm disabled:opacity-40 transition"
+            >
+              <Receipt className="h-4 w-4 stroke-[2.5]" />
+              <span>Proceed to Payment ({formatAUD(totals.total)})</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* ====================================================================
+          ITEM CUSTOMISATION MODAL (Add New or Edit Existing Cart Item)
+         ==================================================================== */}
+      {customizingProduct && (
+        <div className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4">
+          <div className="w-full max-w-md rounded-t-2xl sm:rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden max-h-[90dvh] flex flex-col pb-safe">
+            <div className="flex items-center justify-between bg-[#0D1729] px-5 py-4 text-white shrink-0">
+              <div className="min-w-0 pr-2">
+                <h3 className="font-display text-lg font-bold truncate">{customizingProduct.name}</h3>
+                <p className="text-xs text-[#FFC107] font-mono">
+                  Base {formatAUD(customizingProduct.channelPrices?.pos ?? customizingProduct.price)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomizingProduct(null);
+                  setEditingLineId(null);
+                }}
+                className="h-10 w-10 rounded-xl flex items-center justify-center hover:bg-white/10 shrink-0"
+                aria-label="Close customisation modal"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto ios-scroll">
+              {customizingProduct.supportsSpiceSelection && (
+                <div>
+                  <label className="text-xs font-bold text-[#0D1729] block mb-2">Spice Level</label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(['mild', 'medium', 'hot'] as const).map((level) => (
+                      <button
+                        key={level}
+                        type="button"
+                        onClick={() => setCustomSpice(level)}
+                        className={`min-h-[44px] rounded-xl py-2.5 text-xs font-bold capitalize border transition ${
+                          customSpice === level
+                            ? 'bg-[#0D1729] text-[#FFC107] border-[#0D1729]'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        {level}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="text-xs font-bold text-[#0D1729] block mb-2">Add-ons</label>
+                <div className="grid grid-cols-2 gap-2">
+                  {modifiers
+                    .filter((m) => m.available)
+                    .map((mod) => {
+                      const active = customAddons.some((a) => a.id === mod.id);
+                      return (
+                        <button
+                          key={mod.id}
+                          type="button"
+                          onClick={() =>
+                            setCustomAddons((prev) =>
+                              active
+                                ? prev.filter((a) => a.id !== mod.id)
+                                : [...prev, { id: mod.id, name: mod.name, price: mod.price }]
+                            )
+                          }
+                          className={`min-h-[44px] flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-bold transition ${
+                            active
+                              ? 'border-[#0D1729] bg-[#FFC107]/25 text-[#0D1729]'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="truncate">{mod.name}</span>
+                          <span className="font-mono shrink-0">+{formatAUD(mod.price)}</span>
+                        </button>
+                      );
+                    })}
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-[#0D1729] block mb-1.5">
+                  Special Cooking Instructions
+                </label>
+                <input
+                  type="text"
+                  value={customInstructions}
+                  onChange={(e) => setCustomInstructions(e.target.value)}
+                  placeholder="e.g. No onion, extra butter, well done..."
+                  className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCustomQty((q) => Math.max(1, q - 1))}
+                    className="h-11 w-11 rounded-xl border border-slate-300 flex items-center justify-center hover:bg-slate-100"
+                    aria-label="Decrease quantity"
+                  >
+                    <Minus className="h-4 w-4" />
+                  </button>
+                  <span className="w-8 text-center font-mono text-base font-extrabold tabular-nums">
+                    {customQty}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCustomQty((q) => q + 1)}
+                    className="h-11 w-11 rounded-xl border border-slate-300 flex items-center justify-center hover:bg-slate-100"
+                    aria-label="Increase quantity"
+                  >
+                    <Plus className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={confirmCustomItem}
+                  className="flex-1 min-h-[46px] rounded-xl bg-[#FFC107] px-5 py-2.5 text-sm font-extrabold text-[#0D1729] hover:bg-[#F59E0B]"
+                >
+                  {editingLineId ? 'Update Item' : 'Add to Order'} ({formatAUD(customPreviewTotal)})
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          PAYMENT, CASH CHANGE & SPLIT BILL MODAL
+         ==================================================================== */}
+      {showPaymentModal && (
+        <div className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/65 p-0 sm:p-4 overflow-y-auto">
+          <div className="w-full max-w-xl rounded-t-2xl sm:rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden max-h-[92dvh] flex flex-col pb-safe">
+            <div className="flex items-center justify-between bg-[#0D1729] px-4 sm:px-5 py-3.5 sm:py-4 text-white shrink-0">
+              <div>
+                <h3 className="font-display text-base sm:text-lg font-bold">Checkout &amp; Payment</h3>
+                <p className="text-xs text-slate-300">
+                  Total: <strong className="text-[#FFC107] font-mono">{formatAUD(totals.total)}</strong> · Due:{' '}
+                  <strong className="font-mono">{formatAUD(remainingDue)}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPaymentModal(false)}
+                className="h-10 w-10 rounded-xl flex items-center justify-center hover:bg-white/10"
+                aria-label="Close payment modal"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-4 overflow-y-auto ios-scroll">
+              {/* Split Bill Helper */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#FFF8ED] border border-slate-200 px-3 py-2.5 text-xs">
+                <span className="flex items-center gap-2 font-bold text-[#0D1729]">
+                  <Split className="h-4 w-4 text-[#0D1729]" />
+                  Split Bill Evenly
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[1, 2, 3, 4].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => {
+                        setSplitWays(n);
+                        const perPerson = roundMoney(totals.total / n);
+                        setActivePayAmount(Math.min(perPerson, remainingDue).toFixed(2));
+                      }}
+                      className={`min-h-[36px] rounded-lg px-3 py-1.5 font-bold ${
+                        splitWays === n
+                          ? 'bg-[#0D1729] text-[#FFC107]'
+                          : 'bg-white border border-slate-300 text-slate-700'
+                      }`}
+                    >
+                      {n === 1 ? 'Full' : `÷${n}`}
+                    </button>
+                  ))}
+                  {splitWays > 1 && (
+                    <span className="ml-1 font-mono font-bold text-[#0D1729]">
+                      {formatAUD(roundMoney(totals.total / splitWays))} each
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Payment Method Buttons */}
+              <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+                {([
+                  ['cash', 'Cash', Banknote],
+                  ['eftpos', 'EFTPOS', CreditCard],
+                  ['card', 'Card', CreditCard],
+                  ['online_stripe', 'Online', CreditCard],
+                  ['voucher', 'Voucher', Tag],
+                ] as const).map(([method, label, Icon]) => (
+                  <button
+                    key={method}
+                    type="button"
+                    onClick={() => setActivePayMethod(method)}
+                    className={`min-h-[56px] flex flex-col items-center justify-center gap-1 rounded-xl border py-2.5 text-xs font-bold transition ${
+                      activePayMethod === method
+                        ? 'bg-[#0D1729] text-[#FFC107] border-[#0D1729]'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Icon className="h-4 w-4" />
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Amount + Cash Received / Terminal Ref */}
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-semibold text-slate-600 block mb-1">
+                    Tender Amount (AUD)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={activePayAmount}
+                    onChange={(e) => setActivePayAmount(e.target.value)}
+                    className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 py-2 font-mono text-sm font-bold"
+                  />
+                </div>
+
+                {activePayMethod === 'cash' ? (
+                  <div>
+                    <label className="text-xs font-semibold text-slate-600 block mb-1">
+                      Cash Received (Change:{' '}
+                      <strong className="text-emerald-700">{formatAUD(cashChangePreview)}</strong>)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={cashReceivedInput}
+                      onChange={(e) => setCashReceivedInput(e.target.value)}
+                      className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 py-2 font-mono text-sm font-bold"
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label className="text-xs font-semibold text-slate-600 block mb-1">
+                      EFTPOS / Transaction Reference
+                    </label>
+                    <input
+                      type="text"
+                      value={paymentRefInput}
+                      onChange={(e) => setPaymentRefInput(e.target.value)}
+                      placeholder="Terminal ref or voucher code"
+                      className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {activePayMethod === 'cash' && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs text-slate-500">Quick cash:</span>
+                  {[10, 20, 50, 100].map((bill) => (
+                    <button
+                      key={bill}
+                      type="button"
+                      onClick={() => setCashReceivedInput(bill.toFixed(2))}
+                      className="min-h-[38px] rounded-lg border border-slate-300 bg-slate-50 px-3.5 py-1 font-mono text-xs font-bold hover:bg-slate-200"
+                    >
+                      ${bill}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setCashReceivedInput(remainingDue.toFixed(2))}
+                    className="min-h-[38px] rounded-lg border border-slate-300 bg-slate-50 px-3.5 py-1 text-xs font-semibold hover:bg-slate-200"
+                  >
+                    Exact
+                  </button>
+                </div>
+              )}
+
+              {/* Add Partial Payment for Split Tender */}
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={addSplitTender}
+                  disabled={remainingDue <= 0}
+                  className="min-h-[40px] rounded-xl border border-[#0D1729] px-4 py-2 text-xs font-bold text-[#0D1729] hover:bg-[#0D1729]/5 disabled:opacity-40"
+                >
+                  + Add to Split Payments
+                </button>
+              </div>
+
+              {splitPayments.length > 0 && (
+                <div className="rounded-xl border border-slate-200 divide-y divide-slate-100 text-xs">
+                  {splitPayments.map((sp) => (
+                    <div key={sp.id} className="flex items-center justify-between px-3 py-2.5">
+                      <span className="font-semibold uppercase">
+                        {sp.method} {sp.reference ? `(${sp.reference})` : ''}
+                      </span>
+                      <div className="flex items-center gap-3">
+                        <span className="font-mono font-bold">{formatAUD(sp.amount)}</span>
+                        <button
+                          type="button"
+                          onClick={() => setSplitPayments((p) => p.filter((x) => x.id !== sp.id))}
+                          className="text-red-500 hover:underline"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => finalizeOrder(true)}
+                  className="min-h-[48px] rounded-xl border border-slate-300 bg-white py-3 text-sm font-bold text-slate-700 hover:bg-slate-50"
+                >
+                  Send Unpaid (Pay Later)
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => finalizeOrder(false)}
+                  className="min-h-[48px] rounded-xl bg-emerald-600 py-3 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {submitting ? 'Processing...' : 'Confirm Payment & Print'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          HELD ORDERS RESUME MODAL
+         ==================================================================== */}
+      {showHeldModal && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between bg-[#0D1729] px-5 py-3.5 text-white">
+              <h3 className="font-display text-base font-bold">Held Orders ({heldOrders.length})</h3>
+              <button
+                type="button"
+                onClick={() => setShowHeldModal(false)}
+                className="h-9 w-9 rounded-lg flex items-center justify-center hover:bg-white/10"
+                aria-label="Close held orders"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="p-4 max-h-96 overflow-y-auto divide-y divide-slate-100">
+              {heldOrders.length === 0 ? (
+                <p className="py-8 text-center text-sm text-slate-500">No held orders right now.</p>
+              ) : (
+                heldOrders.map((ho) => (
+                  <div key={ho.id} className="py-3 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="font-mono text-sm font-bold text-[#0D1729]">#{ho.orderNumber}</p>
+                      <p className="text-xs text-slate-500">
+                        {ho.items.length} items · {formatAUD(ho.total)} · {ho.customerName || ho.orderType}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCart(ho.items);
+                        setOrderType(ho.orderType);
+                        setCustomerName(ho.customerName || '');
+                        setCustomerPhone(ho.customerPhone || '');
+                        setOrderNotes(ho.notes || '');
+                        setResumedOrderNumber(ho.orderNumber);
+                        setShowHeldModal(false);
+                        addToast('info', `Loaded held order #${ho.orderNumber} into cart.`);
+                      }}
+                      className="min-h-[44px] rounded-xl bg-[#FFC107] px-4 py-2 text-xs font-extrabold text-[#0D1729] hover:bg-[#F59E0B]"
+                    >
+                      Resume in Cart
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          RECEIPT MODAL
+         ==================================================================== */}
+      {receiptOrder && (
+        <ReceiptModal
+          order={receiptOrder}
+          settings={publicSettings}
+          initialMode={publicSettings.receiptConfig?.paperWidth || '80mm'}
+          onClose={() => setReceiptOrder(null)}
+        />
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,182 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-navy-950: #060D1A;
+  --color-navy-900: #0B162C;
+  --color-navy-800: #132347;
+  --color-navy-700: #1E335E;
+  --color-yolk-500: #F5B700;
+  --color-yolk-600: #D99B00;
+  --color-yolk-400: #FFD13B;
+  --color-yolk-100: #FFF6D6;
+  --color-cream-50: #FFFDF8;
+  --color-cream-100: #F8F6F0;
+  --color-cream-200: #EFEBE0;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    -webkit-text-size-adjust: 100%;
+    overflow-x: clip;
+  }
+
+  body {
+    overflow-x: clip;
+    -webkit-tap-highlight-color: transparent;
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button, a, input, select, textarea {
+    touch-action: manipulation;
+  }
+
+  /* Prevent Apple iPhone / iOS Safari auto-zoom when focusing inputs < 16px */
+  @media (max-width: 767px) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    select,
+    textarea {
+      font-size: 16px !important;
+    }
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* iOS momentum scrolling & safe-area utilities */
+.ios-scroll {
+  -webkit-overflow-scrolling: touch;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* Touch-friendly scrollbar polish */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.18);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(15, 23, 42, 0.32);
+}
+
+/* Thermal Receipt (58mm / 80mm) & Multi-Page A4 Financial Report Print Rules */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0d1729 !important;
+    overflow: visible !important;
+    height: auto !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  /* When printing a thermal/A4 receipt modal, isolate only #eggtown-print-area */
+  body:not(.printing-financial-report) * {
+    visibility: hidden !important;
+  }
+  body:not(.printing-financial-report) #eggtown-print-area,
+  body:not(.printing-financial-report) #eggtown-print-area * {
+    visibility: visible !important;
+  }
+  body:not(.printing-financial-report) #eggtown-print-area {
+    position: fixed !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+
+  /* When printing Financial Reports, flow naturally across multiple A4 pages */
+  body.printing-financial-report .financial-screen-only,
+  body.printing-financial-report aside,
+  body.printing-financial-report header,
+  body.printing-financial-report nav {
+    display: none !important;
+  }
+
+  body.printing-financial-report #eggtown-financial-print-report {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    max-width: none !important;
+    background: #ffffff !important;
+    color: #0d1729 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    overflow: visible !important;
+  }
+
+  #eggtown-financial-print-report table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    page-break-inside: auto !important;
+  }
+
+  #eggtown-financial-print-report thead {
+    display: table-header-group !important;
+  }
+
+  #eggtown-financial-print-report tfoot {
+    display: table-footer-group !important;
+  }
+
+  #eggtown-financial-print-report tr,
+  #eggtown-financial-print-report .print-avoid-break {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  #eggtown-financial-print-report .print-page-break {
+    break-before: page !important;
+    page-break-before: always !important;
+  }
+}

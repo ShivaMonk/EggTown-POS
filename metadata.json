@@ -1,0 +1,6 @@
+{
+  "name": "EggTown POS – Restaurant & Online Ordering System",
+  "description": "Full-stack restaurant POS, online ordering website, Kitchen Display System, table management, delivery driver portal, inventory, and financial reporting for The Egg Town Brisbane.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
