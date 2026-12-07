@@ -3,10 +3,12 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Download,
   MapPin,
   MessageSquare,
   Navigation,
   Phone,
+  Printer,
   Send,
   Share2,
   Smartphone,
@@ -25,6 +27,12 @@ import {
 } from '../lib/calculations';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { cleanPayload } from '../lib/firestoreOps';
+import {
+  buildDeliverySlipPrintHtml,
+  downloadPdfDocument,
+  generateDeliverySlipPdf,
+  printDocumentHtml,
+} from '../lib/printPdfService';
 import { DeliveryAssignment, Order } from '../types';
 
 function formatClock(ms: number): string {
@@ -43,11 +51,51 @@ export const DeliveriesView: React.FC<{ portalMode?: boolean }> = ({ portalMode 
     users,
     orders,
     publicSettings,
+    privateSettings,
     userAccount,
     isPosStaff,
     setActiveSection,
     addToast,
   } = useApp();
+
+  const mergedPrintSettings = useMemo(
+    () => ({
+      ...publicSettings,
+      printerConfig: privateSettings?.printerConfig ?? publicSettings.printerConfig,
+    }),
+    [publicSettings, privateSettings]
+  );
+
+  const handlePrintDeliverySlip = async (del: DeliveryAssignment, linkedOrder?: Order) => {
+    const htmlBody = buildDeliverySlipPrintHtml({
+      delivery: del,
+      order: linkedOrder ?? null,
+      settings: mergedPrintSettings,
+    });
+    const res = await printDocumentHtml({
+      title: `Delivery Slip #${del.orderNumber}`,
+      htmlBody,
+      paperSize: mergedPrintSettings.printerConfig?.defaultPaperSize === '58mm' ? '58mm' : '80mm',
+      marginMm: mergedPrintSettings.printerConfig?.printableMarginMm ?? 3,
+      copies: mergedPrintSettings.printerConfig?.receiptCopies ?? 1,
+      localBridgeUrl: mergedPrintSettings.printerConfig?.localBridgeUrl,
+    });
+    addToast(res.ok ? 'success' : 'warning', res.message);
+  };
+
+  const handleDownloadDeliverySlipPdf = async (del: DeliveryAssignment, linkedOrder?: Order) => {
+    try {
+      const { doc: pdfDoc, filename } = await generateDeliverySlipPdf({
+        delivery: del,
+        order: linkedOrder ?? null,
+        settings: mergedPrintSettings,
+      });
+      const res = downloadPdfDocument(pdfDoc, filename);
+      addToast(res.ok ? 'success' : 'warning', res.message);
+    } catch (err) {
+      addToast('error', err instanceof Error ? err.message : 'Failed to generate delivery slip PDF.');
+    }
+  };
 
   const [proofInput, setProofInput] = useState<Record<string, string>>({});
   const [driverNotes, setDriverNotes] = useState<Record<string, string>>({});
@@ -390,6 +438,26 @@ export const DeliveriesView: React.FC<{ portalMode?: boolean }> = ({ portalMode 
                     >
                       <Send className="h-3.5 w-3.5" />
                       Send to DP Phone
+                    </button>
+                  </div>
+
+                  {/* Delivery Slip Print & PDF Actions */}
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => handlePrintDeliverySlip(del, linkedOrder)}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-700 hover:bg-slate-50"
+                    >
+                      <Printer className="h-3.5 w-3.5" />
+                      Print Slip
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadDeliverySlipPdf(del, linkedOrder)}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-[11px] font-bold text-[#0B162C] hover:bg-slate-100"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Download PDF
                     </button>
                   </div>
 

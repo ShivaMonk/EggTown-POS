@@ -31,7 +31,7 @@ service cloud.firestore {
     }
 
     function isOptStr(data, key, maxLen) {
-      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
     }
 
     function isReqStr(data, key, maxLen) {
@@ -39,65 +39,81 @@ service cloud.firestore {
     }
 
     function isOptNum(data, key) {
-      return !(key in data) || (data[key] is number);
+      return !(key in data) || data[key] == null || (data[key] is number);
     }
 
     function isOptBool(data, key) {
-      return !(key in data) || (data[key] is bool);
+      return !(key in data) || data[key] == null || (data[key] is bool);
     }
 
     function isEnv(val) {
       return val is string && val.size() <= 16 && val in ['production', 'test'];
     }
 
-    // Bootstrapped Owner (strictly requires verified email) + trusted /admins lookup
+    // Strict RBAC role helpers backed by verified owner bootstrap + Firestore /admins and /users documents
     function isBootstrappedOwner() {
-      return isVerified() && request.auth.token.email == 'patelbiren131095@gmail.com';
-    }
-
-    function isAdmin() {
-      return isBootstrappedOwner() ||
-        (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+      return isVerified() &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'patelbiren131095@gmail.com';
     }
 
     function hasActiveUserDoc() {
       return isVerified() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
     }
 
-    function userRole() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    function userDocData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
     function userActive() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+      return hasActiveUserDoc() &&
+        ('status' in userDocData()) &&
+        userDocData().status is string &&
+        userDocData().status.lower() == 'active';
+    }
+
+    function userHasRole(allowedRoles) {
+      return userActive() &&
+        ('role' in userDocData()) &&
+        userDocData().role is string &&
+        userDocData().role.lower() in allowedRoles;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        isBootstrappedOwner() ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        userHasRole(['owner', 'admin', 'administrator'])
+      );
     }
 
     function hasRole(allowedRoles) {
-      return isAdmin() || (hasActiveUserDoc() && userActive() && userRole() in allowedRoles);
+      return isAdmin() || userHasRole(allowedRoles);
     }
 
     function isManagerOrAdmin() {
-      return hasRole(['owner', 'manager']);
+      return hasRole(['owner', 'admin', 'administrator', 'manager']);
     }
 
     function isPosStaff() {
-      return hasRole(['owner', 'manager', 'cashier']);
+      return hasRole(['owner', 'admin', 'administrator', 'manager', 'cashier']);
     }
 
     function isKitchenStaff() {
-      return hasRole(['owner', 'manager', 'kitchen']);
+      return hasRole(['owner', 'admin', 'administrator', 'manager', 'kitchen']);
     }
 
     function isDriverStaff() {
-      return hasRole(['owner', 'manager', 'driver']);
+      return hasRole(['owner', 'admin', 'administrator', 'manager', 'driver']);
     }
 
     function isAccountsOrAdmin() {
-      return hasRole(['owner', 'manager', 'accounts']);
+      return hasRole(['owner', 'admin', 'administrator', 'manager', 'accounts']);
     }
 
     function isAnyStaff() {
-      return hasRole(['owner', 'manager', 'cashier', 'kitchen', 'driver', 'accounts']);
+      return hasRole(['owner', 'admin', 'administrator', 'manager', 'cashier', 'kitchen', 'driver', 'accounts']);
     }
 
     // =========================================================================
@@ -109,7 +125,7 @@ service cloud.firestore {
         data.keys().hasOnly(['uid', 'email', 'role', 'grantedBy', 'createdAt']) &&
         isReqStr(data, 'uid', 128) &&
         isReqStr(data, 'email', 200) &&
-        data.role is string && data.role.size() <= 20 && data.role in ['owner', 'manager'] &&
+        data.role is string && data.role.size() <= 20 && data.role in ['owner', 'admin', 'administrator', 'manager'] &&
         isOptStr(data, 'grantedBy', 128) &&
         data.createdAt is timestamp;
     }
@@ -121,9 +137,9 @@ service cloud.firestore {
         isReqStr(data, 'email', 200) &&
         isReqStr(data, 'displayName', 120) &&
         isOptStr(data, 'phone', 40) &&
-        data.role is string && data.role.size() <= 24 && data.role in ['owner', 'manager', 'cashier', 'kitchen', 'driver', 'accounts', 'customer'] &&
+        data.role is string && data.role.size() <= 24 && data.role in ['owner', 'admin', 'administrator', 'manager', 'cashier', 'kitchen', 'driver', 'accounts', 'customer'] &&
         data.status is string && data.status.size() <= 20 && data.status in ['active', 'inactive', 'invited'] &&
-        (!('permissions' in data) || (data.permissions is list && data.permissions.size() <= 40)) &&
+        (!('permissions' in data) || data.permissions == null || (data.permissions is list && data.permissions.size() <= 40)) &&
         isOptBool(data, 'driverAvailable') &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -202,7 +218,7 @@ service cloud.firestore {
         isOptNum(data, 'prepTimeMins') &&
         isOptStr(data, 'spiceLevel', 20) &&
         isOptBool(data, 'supportsSpiceSelection') &&
-        (!('addons' in data) || (data.addons is list && data.addons.size() <= 20)) &&
+        (!('addons' in data) || data.addons == null || (data.addons is list && data.addons.size() <= 20)) &&
         isOptStr(data, 'allergens', 300) &&
         isOptBool(data, 'allergensVerified') &&
         data.gstClassification is string && data.gstClassification.size() <= 24 && data.gstClassification in ['gst_inclusive', 'gst_free', 'input_taxed'] &&
@@ -225,7 +241,11 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    function isValidOrder(data) {
+    function isOptNumNonNeg(data, key) {
+      return !(key in data) || data[key] == null || (data[key] is number && data[key] >= 0);
+    }
+
+    function isValidOrderCreate(data) {
       return data.keys().hasAll([
           'orderNumber', 'environment', 'source', 'orderType', 'status', 'paymentStatus',
           'items', 'subtotal', 'discountAmount', 'deliveryFee', 'gstAmount', 'total',
@@ -233,24 +253,45 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'orderNumber', 'externalOrderId', 'environment', 'source', 'orderType', 'status',
-          'paymentStatus', 'tableId', 'tableNumber', 'customerId', 'customerUid',
+          'paymentStatus', 'tableId', 'tableNumber', 'tableSessionId', 'allocationStatus',
+          'allocatedByUid', 'allocatedByName', 'allocatedAt', 'previousTableId',
+          'previousTableNumber', 'tableTransferHistory', 'customerId', 'customerUid',
           'customerName', 'customerPhone', 'customerEmail', 'deliveryAddress',
           'deliveryDistanceKm', 'deliveryFee', 'deliveryStatus', 'driverId', 'driverName',
           'items', 'subtotal', 'discountAmount', 'couponCode', 'gstAmount',
           'marketplaceCommission', 'total', 'paidAmount', 'refundedAmount', 'notes',
           'prepTimeMins', 'scheduledFor', 'idempotencyKey', 'inventoryDeducted',
           'assignedStaffId', 'assignedStaffName', 'statusHistory', 'held',
+          'heldStatus', 'heldAt', 'resumedAt', 'resumedByUid', 'resumedByName',
           'createdAt', 'updatedAt'
         ]) &&
-        isReqStr(data, 'orderNumber', 40) &&
+        data.deliveryFee is number && data.deliveryFee >= 0 &&
+        data.discountAmount is number && data.discountAmount >= 0 &&
+        data.gstAmount is number && data.gstAmount >= 0 &&
+        data.paidAmount is number && data.paidAmount >= 0 &&
+        data.refundedAmount is number && data.refundedAmount >= 0 &&
+        isReqStr(data, 'idempotencyKey', 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return isReqStr(data, 'orderNumber', 40) &&
         isOptStr(data, 'externalOrderId', 120) &&
-        isEnv(data.environment) &&
-        data.source is string && data.source.size() <= 24 && data.source in ['pos', 'website', 'ubereats', 'doordash', 'phone', 'table_qr'] &&
-        data.orderType is string && data.orderType.size() <= 20 && data.orderType in ['dine_in', 'pickup', 'delivery'] &&
-        data.status is string && data.status.size() <= 24 && data.status in ['new', 'accepted', 'preparing', 'ready', 'collected', 'out_for_delivery', 'completed', 'rejected', 'cancelled', 'refunded'] &&
-        data.paymentStatus is string && data.paymentStatus.size() <= 24 && data.paymentStatus in ['unpaid', 'pending', 'partially_paid', 'paid', 'partially_refunded', 'refunded'] &&
+        ('environment' in data) && isEnv(data.environment) &&
+        ('source' in data) && data.source is string && data.source.size() <= 24 && data.source in ['pos', 'website', 'ubereats', 'doordash', 'phone', 'table_qr'] &&
+        ('orderType' in data) && data.orderType is string && data.orderType.size() <= 20 && data.orderType in ['dine_in', 'pickup', 'delivery'] &&
+        ('status' in data) && data.status is string && data.status.size() <= 24 && data.status in ['new', 'accepted', 'preparing', 'ready', 'collected', 'out_for_delivery', 'completed', 'rejected', 'cancelled', 'refunded'] &&
+        ('paymentStatus' in data) && data.paymentStatus is string && data.paymentStatus.size() <= 24 && data.paymentStatus in ['unpaid', 'pending', 'partially_paid', 'paid', 'partially_refunded', 'refunded'] &&
         isOptStr(data, 'tableId', 64) &&
         isOptStr(data, 'tableNumber', 32) &&
+        isOptStr(data, 'tableSessionId', 128) &&
+        (!('allocationStatus' in data) || data.allocationStatus == null || (data.allocationStatus is string && data.allocationStatus.size() <= 24 && data.allocationStatus in ['unassigned', 'assigned', 'qr_assigned', 'not_applicable'])) &&
+        isOptStr(data, 'allocatedByUid', 128) &&
+        isOptStr(data, 'allocatedByName', 120) &&
+        isOptStr(data, 'allocatedAt', 60) &&
+        isOptStr(data, 'previousTableId', 64) &&
+        isOptStr(data, 'previousTableNumber', 32) &&
+        (!('tableTransferHistory' in data) || data.tableTransferHistory == null || (data.tableTransferHistory is list && data.tableTransferHistory.size() <= 50)) &&
         isOptStr(data, 'customerId', 128) &&
         isOptStr(data, 'customerUid', 128) &&
         isOptStr(data, 'customerName', 120) &&
@@ -258,29 +299,54 @@ service cloud.firestore {
         isOptStr(data, 'customerEmail', 200) &&
         isOptStr(data, 'deliveryAddress', 300) &&
         isOptNum(data, 'deliveryDistanceKm') &&
-        data.deliveryFee is number && data.deliveryFee >= 0 &&
+        isOptNumNonNeg(data, 'deliveryFee') &&
         isOptStr(data, 'deliveryStatus', 40) &&
         isOptStr(data, 'driverId', 128) &&
         isOptStr(data, 'driverName', 120) &&
-        data.items is list && data.items.size() <= 60 &&
-        data.subtotal is number && data.subtotal >= 0 &&
-        data.discountAmount is number && data.discountAmount >= 0 &&
+        ('items' in data) && data.items is list && data.items.size() <= 200 &&
+        ('subtotal' in data) && data.subtotal is number && data.subtotal >= 0 &&
+        isOptNumNonNeg(data, 'discountAmount') &&
         isOptStr(data, 'couponCode', 40) &&
-        data.gstAmount is number && data.gstAmount >= 0 &&
+        isOptNumNonNeg(data, 'gstAmount') &&
         isOptNum(data, 'marketplaceCommission') &&
-        data.total is number && data.total >= 0 &&
-        data.paidAmount is number && data.paidAmount >= 0 &&
-        data.refundedAmount is number && data.refundedAmount >= 0 &&
+        ('total' in data) && data.total is number && data.total >= 0 &&
+        isOptNumNonNeg(data, 'paidAmount') &&
+        isOptNumNonNeg(data, 'refundedAmount') &&
         isOptStr(data, 'notes', 500) &&
         isOptNum(data, 'prepTimeMins') &&
         isOptStr(data, 'scheduledFor', 60) &&
-        isReqStr(data, 'idempotencyKey', 128) &&
+        isOptStr(data, 'idempotencyKey', 128) &&
         isOptBool(data, 'inventoryDeducted') &&
         isOptStr(data, 'assignedStaffId', 128) &&
         isOptStr(data, 'assignedStaffName', 120) &&
-        (!('statusHistory' in data) || (data.statusHistory is list && data.statusHistory.size() <= 30)) &&
+        (!('statusHistory' in data) || data.statusHistory == null || (data.statusHistory is list && data.statusHistory.size() <= 100)) &&
         isOptBool(data, 'held') &&
-        data.createdAt is timestamp &&
+        (!('heldStatus' in data) || data.heldStatus == null || (data.heldStatus is string && data.heldStatus.size() <= 20 && data.heldStatus in ['held', 'resumed'])) &&
+        isOptStr(data, 'heldAt', 60) &&
+        isOptStr(data, 'resumedAt', 60) &&
+        isOptStr(data, 'resumedByUid', 128) &&
+        isOptStr(data, 'resumedByName', 120) &&
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrderTableAllocationUpdate(data) {
+      return isOptStr(data, 'tableId', 64) &&
+        isOptStr(data, 'tableNumber', 32) &&
+        isOptStr(data, 'tableSessionId', 128) &&
+        (!('allocationStatus' in data) || data.allocationStatus == null || (data.allocationStatus is string && data.allocationStatus.size() <= 24 && data.allocationStatus in ['unassigned', 'assigned', 'qr_assigned', 'not_applicable'])) &&
+        isOptStr(data, 'allocatedByUid', 128) &&
+        isOptStr(data, 'allocatedByName', 120) &&
+        isOptStr(data, 'allocatedAt', 60) &&
+        isOptStr(data, 'previousTableId', 64) &&
+        isOptStr(data, 'previousTableNumber', 32) &&
+        (!('tableTransferHistory' in data) || data.tableTransferHistory == null || (data.tableTransferHistory is list && data.tableTransferHistory.size() <= 50)) &&
+        (!('statusHistory' in data) || data.statusHistory == null || (data.statusHistory is list && data.statusHistory.size() <= 100)) &&
+        isOptNumNonNeg(data, 'discountAmount') &&
+        isOptNumNonNeg(data, 'deliveryFee') &&
+        isOptNumNonNeg(data, 'gstAmount') &&
+        isOptNumNonNeg(data, 'paidAmount') &&
+        isOptNumNonNeg(data, 'refundedAmount') &&
         data.updatedAt is timestamp;
     }
 
@@ -288,11 +354,15 @@ service cloud.firestore {
       return status in ['completed', 'cancelled', 'refunded', 'rejected'];
     }
 
-    function isValidOrderItem(data) {
+    function isValidOrderItemCreate(data) {
       return data.keys().hasAll(['orderId', 'environment', 'productId', 'productName', 'quantity', 'unitPrice', 'lineTotal', 'createdAt']) &&
         data.keys().hasOnly(['orderId', 'environment', 'productId', 'productName', 'categoryName', 'quantity', 'unitPrice', 'lineTotal', 'completed', 'createdAt']) &&
-        isReqStr(data, 'orderId', 128) &&
-        isEnv(data.environment) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidOrderItem(data) {
+      return isReqStr(data, 'orderId', 128) &&
+        ('environment' in data) && isEnv(data.environment) &&
         isReqStr(data, 'productId', 64) &&
         isReqStr(data, 'productName', 120) &&
         isOptStr(data, 'categoryName', 80) &&
@@ -300,15 +370,19 @@ service cloud.firestore {
         data.unitPrice is number && data.unitPrice >= 0 &&
         data.lineTotal is number && data.lineTotal >= 0 &&
         isOptBool(data, 'completed') &&
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp);
+    }
+
+    function isValidPaymentCreate(data) {
+      return data.keys().hasAll(['orderId', 'environment', 'method', 'amount', 'status', 'idempotencyKey', 'recordedByUid', 'createdAt']) &&
+        data.keys().hasOnly(['orderId', 'orderNumber', 'environment', 'method', 'amount', 'cashReceived', 'changeGiven', 'reference', 'status', 'idempotencyKey', 'recordedByUid', 'recordedByName', 'createdAt']) &&
         data.createdAt is timestamp;
     }
 
     function isValidPayment(data) {
-      return data.keys().hasAll(['orderId', 'environment', 'method', 'amount', 'status', 'idempotencyKey', 'recordedByUid', 'createdAt']) &&
-        data.keys().hasOnly(['orderId', 'orderNumber', 'environment', 'method', 'amount', 'cashReceived', 'changeGiven', 'reference', 'status', 'idempotencyKey', 'recordedByUid', 'recordedByName', 'createdAt']) &&
-        isReqStr(data, 'orderId', 128) &&
+      return isReqStr(data, 'orderId', 128) &&
         isOptStr(data, 'orderNumber', 40) &&
-        isEnv(data.environment) &&
+        ('environment' in data) && isEnv(data.environment) &&
         data.method is string && data.method.size() <= 30 && data.method in ['cash', 'eftpos', 'card', 'online_stripe', 'voucher', 'marketplace_prepaid'] &&
         data.amount is number && data.amount > 0 &&
         isOptNum(data, 'cashReceived') &&
@@ -318,7 +392,7 @@ service cloud.firestore {
         isReqStr(data, 'idempotencyKey', 128) &&
         isReqStr(data, 'recordedByUid', 128) &&
         isOptStr(data, 'recordedByName', 120) &&
-        data.createdAt is timestamp;
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp);
     }
 
     function isValidRefund(data) {
@@ -352,45 +426,130 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    function isValidTable(data) {
+    function isValidTableCreate(data) {
       return data.keys().hasAll(['tableNumber', 'capacity', 'status', 'x', 'y', 'updatedAt']) &&
-        data.keys().hasOnly(['tableNumber', 'label', 'capacity', 'status', 'zone', 'x', 'y', 'currentOrderId', 'mergedWith', 'reservationName', 'reservationTime', 'updatedAt']) &&
-        isReqStr(data, 'tableNumber', 20) &&
+        data.keys().hasOnly([
+          'tableNumber', 'label', 'capacity', 'status', 'zone', 'x', 'y',
+          'currentOrderId', 'activeSessionId', 'mergedWith', 'mergedTableIds',
+          'reservationName', 'reservationTime', 'qrToken', 'qrVersion', 'qrEnabled',
+          'occupiedAt', 'updatedAt'
+        ]);
+    }
+
+    function isValidTable(data) {
+      return isReqStr(data, 'tableNumber', 20) &&
         isOptStr(data, 'label', 60) &&
         data.capacity is number && data.capacity >= 1 && data.capacity <= 40 &&
-        data.status is string && data.status.size() <= 20 && data.status in ['available', 'occupied', 'reserved'] &&
+        data.status is string && data.status.size() <= 24 && data.status in ['available', 'occupied', 'reserved', 'awaiting_payment', 'requires_cleaning', 'disabled'] &&
         isOptStr(data, 'zone', 40) &&
-        data.x is number && data.y is number &&
+        isOptNum(data, 'x') && isOptNum(data, 'y') &&
         isOptStr(data, 'currentOrderId', 128) &&
+        isOptStr(data, 'activeSessionId', 128) &&
         isOptStr(data, 'mergedWith', 64) &&
+        (!('mergedTableIds' in data) || data.mergedTableIds == null || (data.mergedTableIds is list && data.mergedTableIds.size() <= 12)) &&
         isOptStr(data, 'reservationName', 120) &&
         isOptStr(data, 'reservationTime', 40) &&
+        isOptStr(data, 'qrToken', 128) &&
+        isOptNum(data, 'qrVersion') &&
+        isOptBool(data, 'qrEnabled') &&
+        (!('occupiedAt' in data) || data.occupiedAt is timestamp || data.occupiedAt is string || data.occupiedAt == null) &&
         data.updatedAt is timestamp;
+    }
+
+    function isValidTableOccupancyUpdate(data) {
+      return ('status' in data) &&
+        data.status is string &&
+        data.status.size() <= 24 &&
+        data.status in ['available', 'occupied', 'reserved', 'awaiting_payment', 'requires_cleaning', 'disabled'] &&
+        isOptStr(data, 'currentOrderId', 128) &&
+        isOptStr(data, 'activeSessionId', 128) &&
+        isOptStr(data, 'mergedWith', 64) &&
+        (!('mergedTableIds' in data) || data.mergedTableIds == null || (data.mergedTableIds is list && data.mergedTableIds.size() <= 12)) &&
+        isOptStr(data, 'reservationName', 120) &&
+        isOptStr(data, 'reservationTime', 40) &&
+        (!('occupiedAt' in data) || data.occupiedAt is timestamp || data.occupiedAt is string || data.occupiedAt == null) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTableSessionCreate(data) {
+      return data.keys().hasAll(['environment', 'tableId', 'tableNumber', 'status', 'orderIds', 'openedAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'environment', 'tableId', 'tableNumber', 'mergedTableIds', 'mergedTableNumbers',
+          'status', 'orderIds', 'customerName', 'customerPhone', 'openedAt',
+          'openedByUid', 'openedByName', 'closedAt', 'closedByUid', 'closedByName',
+          'closureExceptionReason', 'createdAt', 'updatedAt'
+        ]) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidTableSession(data) {
+      return ('environment' in data) && isEnv(data.environment) &&
+        isReqStr(data, 'tableId', 64) &&
+        isReqStr(data, 'tableNumber', 32) &&
+        (!('mergedTableIds' in data) || data.mergedTableIds == null || (data.mergedTableIds is list && data.mergedTableIds.size() <= 12)) &&
+        (!('mergedTableNumbers' in data) || data.mergedTableNumbers == null || (data.mergedTableNumbers is list && data.mergedTableNumbers.size() <= 12)) &&
+        data.status is string && data.status.size() <= 24 && data.status in ['open', 'awaiting_payment', 'closed'] &&
+        data.orderIds is list && data.orderIds.size() <= 100 &&
+        isOptStr(data, 'customerName', 120) &&
+        isOptStr(data, 'customerPhone', 40) &&
+        (!('openedAt' in data) || data.openedAt == null || data.openedAt is timestamp || (data.openedAt is string && data.openedAt.size() <= 60)) &&
+        isOptStr(data, 'openedByUid', 128) &&
+        isOptStr(data, 'openedByName', 120) &&
+        (!('closedAt' in data) || data.closedAt == null || data.closedAt is timestamp || (data.closedAt is string && data.closedAt.size() <= 60)) &&
+        isOptStr(data, 'closedByUid', 128) &&
+        isOptStr(data, 'closedByName', 120) &&
+        isOptStr(data, 'closureExceptionReason', 300) &&
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidKitchenTicketCreate(data) {
+      return data.keys().hasAll(['orderId', 'orderNumber', 'environment', 'status', 'items', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'orderId', 'orderNumber', 'environment', 'source', 'orderType',
+          'tableId', 'tableNumber', 'tableSessionId', 'allocationStatus',
+          'status', 'items', 'allergyAlerts', 'estimatedMins', 'startedAt',
+          'readyAt', 'completedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.createdAt is timestamp;
     }
 
     function isValidKitchenTicket(data) {
-      return data.keys().hasAll(['orderId', 'orderNumber', 'environment', 'status', 'items', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['orderId', 'orderNumber', 'environment', 'source', 'orderType', 'tableNumber', 'status', 'items', 'allergyAlerts', 'estimatedMins', 'startedAt', 'readyAt', 'completedAt', 'createdAt', 'updatedAt']) &&
-        isReqStr(data, 'orderId', 128) &&
+      return isReqStr(data, 'orderId', 128) &&
         isReqStr(data, 'orderNumber', 40) &&
-        isEnv(data.environment) &&
+        ('environment' in data) && isEnv(data.environment) &&
         isOptStr(data, 'source', 30) &&
         isOptStr(data, 'orderType', 30) &&
+        isOptStr(data, 'tableId', 64) &&
         isOptStr(data, 'tableNumber', 32) &&
+        isOptStr(data, 'tableSessionId', 128) &&
+        (!('allocationStatus' in data) || data.allocationStatus == null || (data.allocationStatus is string && data.allocationStatus.size() <= 24 && data.allocationStatus in ['unassigned', 'assigned', 'qr_assigned', 'not_applicable'])) &&
         data.status is string && data.status.size() <= 20 && data.status in ['new', 'accepted', 'preparing', 'ready', 'completed', 'cancelled'] &&
-        data.items is list && data.items.size() <= 60 &&
+        data.items is list && data.items.size() <= 200 &&
         isOptStr(data, 'allergyAlerts', 300) &&
         isOptNum(data, 'estimatedMins') &&
-        data.createdAt is timestamp &&
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
         data.updatedAt is timestamp;
     }
 
-    function isValidDelivery(data) {
+    function isValidKitchenTicketTableUpdate(data) {
+      return isOptStr(data, 'tableId', 64) &&
+        isOptStr(data, 'tableNumber', 32) &&
+        isOptStr(data, 'tableSessionId', 128) &&
+        (!('allocationStatus' in data) || data.allocationStatus == null || (data.allocationStatus is string && data.allocationStatus.size() <= 24 && data.allocationStatus in ['unassigned', 'assigned', 'qr_assigned', 'not_applicable'])) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryCreate(data) {
       return data.keys().hasAll(['orderId', 'orderNumber', 'environment', 'deliveryAddress', 'status', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly(['orderId', 'orderNumber', 'environment', 'driverId', 'driverName', 'customerName', 'customerPhone', 'deliveryAddress', 'distanceKm', 'deliveryFee', 'status', 'deliveryNotes', 'proofOfDeliveryNote', 'createdAt', 'updatedAt']) &&
-        isReqStr(data, 'orderId', 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidDelivery(data) {
+      return isReqStr(data, 'orderId', 128) &&
         isReqStr(data, 'orderNumber', 40) &&
-        isEnv(data.environment) &&
+        ('environment' in data) && isEnv(data.environment) &&
         isOptStr(data, 'driverId', 128) &&
         isOptStr(data, 'driverName', 120) &&
         isOptStr(data, 'customerName', 120) &&
@@ -401,7 +560,7 @@ service cloud.firestore {
         data.status is string && data.status.size() <= 24 && data.status in ['unassigned', 'assigned', 'picked_up', 'out_for_delivery', 'delivered', 'failed'] &&
         isOptStr(data, 'deliveryNotes', 400) &&
         isOptStr(data, 'proofOfDeliveryNote', 400) &&
-        data.createdAt is timestamp &&
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
         data.updatedAt is timestamp;
     }
 
@@ -417,17 +576,20 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    function isValidIngredient(data) {
+    function isValidIngredientCreate(data) {
       return data.keys().hasAll(['name', 'unit', 'unitCost', 'currentStock', 'minStockLevel', 'updatedAt']) &&
-        data.keys().hasOnly(['name', 'category', 'supplierId', 'supplierName', 'unit', 'unitCost', 'currentStock', 'minStockLevel', 'expiryDate', 'batchNumber', 'updatedAt']) &&
-        isReqStr(data, 'name', 120) &&
+        data.keys().hasOnly(['name', 'category', 'supplierId', 'supplierName', 'unit', 'unitCost', 'currentStock', 'minStockLevel', 'expiryDate', 'batchNumber', 'updatedAt']);
+    }
+
+    function isValidIngredient(data) {
+      return isReqStr(data, 'name', 120) &&
         isOptStr(data, 'category', 60) &&
         isOptStr(data, 'supplierId', 128) &&
         isOptStr(data, 'supplierName', 120) &&
         isReqStr(data, 'unit', 24) &&
-        data.unitCost is number && data.unitCost >= 0 &&
-        data.currentStock is number &&
-        data.minStockLevel is number && data.minStockLevel >= 0 &&
+        isOptNumNonNeg(data, 'unitCost') &&
+        ('currentStock' in data) && data.currentStock is number &&
+        isOptNumNonNeg(data, 'minStockLevel') &&
         isOptStr(data, 'expiryDate', 40) &&
         isOptStr(data, 'batchNumber', 60) &&
         data.updatedAt is timestamp;
@@ -492,14 +654,18 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
-    function isValidCashShift(data) {
+    function isValidCashShiftCreate(data) {
       return data.keys().hasAll(['environment', 'status', 'staffUid', 'staffName', 'openingBalance', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly(['environment', 'status', 'staffUid', 'staffName', 'openingBalance', 'cashSales', 'cashRefunds', 'cashExpenses', 'cashDeposits', 'expectedClosing', 'actualCounted', 'variance', 'notes', 'approvedByUid', 'approvedByName', 'closedAt', 'createdAt', 'updatedAt']) &&
-        isEnv(data.environment) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCashShift(data) {
+      return ('environment' in data) && isEnv(data.environment) &&
         data.status is string && data.status.size() <= 16 && data.status in ['open', 'closed', 'approved'] &&
         isReqStr(data, 'staffUid', 128) &&
         isReqStr(data, 'staffName', 120) &&
-        data.openingBalance is number && data.openingBalance >= 0 &&
+        isOptNumNonNeg(data, 'openingBalance') &&
         isOptNum(data, 'cashSales') &&
         isOptNum(data, 'cashRefunds') &&
         isOptNum(data, 'cashExpenses') &&
@@ -510,7 +676,7 @@ service cloud.firestore {
         isOptStr(data, 'notes', 400) &&
         isOptStr(data, 'approvedByUid', 128) &&
         isOptStr(data, 'approvedByName', 120) &&
-        data.createdAt is timestamp &&
+        (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
         data.updatedAt is timestamp;
     }
 
@@ -522,8 +688,8 @@ service cloud.firestore {
         data.type is string && data.type.size() <= 24 && data.type in ['percentage', 'fixed', 'free_delivery', 'first_order', 'meal_deal'] &&
         data.value is number && data.value >= 0 &&
         data.minOrderAmount is number && data.minOrderAmount >= 0 &&
-        (!('channels' in data) || (data.channels is list && data.channels.size() <= 10)) &&
-        (!('categoryIds' in data) || (data.categoryIds is list && data.categoryIds.size() <= 20)) &&
+        (!('channels' in data) || data.channels == null || (data.channels is list && data.channels.size() <= 10)) &&
+        (!('categoryIds' in data) || data.categoryIds == null || (data.categoryIds is list && data.categoryIds.size() <= 20)) &&
         data.active is bool &&
         isOptStr(data, 'startsAt', 40) &&
         isOptStr(data, 'endsAt', 40) &&
@@ -617,7 +783,7 @@ service cloud.firestore {
       allow create: if isValidId(adminId) && isValidAdminRecord(incoming()) &&
         incoming().uid == adminId &&
         incoming().createdAt == request.time &&
-        (isAdmin() || (isBootstrappedOwner() && adminId == request.auth.uid && incoming().role == 'owner'));
+        isAdmin();
       allow update: if isValidId(adminId) && isValidAdminRecord(incoming()) && isAdmin() &&
         incoming().createdAt == existing().createdAt &&
         incoming().diff(existing()).affectedKeys().hasOnly(['role', 'email']);
@@ -633,7 +799,6 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           isManagerOrAdmin() ||
-          (isBootstrappedOwner() && userId == request.auth.uid && incoming().role == 'owner' && incoming().status == 'active') ||
           (isVerified() && userId == request.auth.uid && incoming().role == 'customer' && incoming().status == 'active')
         );
       allow update: if isValidId(userId) && isValidUserAccount(incoming()) &&
@@ -705,7 +870,7 @@ service cloud.firestore {
         (isDriverStaff() && existing().driverId == request.auth.uid) ||
         (existing().customerUid == request.auth.uid)
       );
-      allow create: if isValidId(orderId) && isValidOrder(incoming()) &&
+      allow create: if isValidId(orderId) && isValidOrderCreate(incoming()) && isValidOrder(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
@@ -720,56 +885,106 @@ service cloud.firestore {
             incoming().refundedAmount == 0
           )
         );
-      allow update: if isValidId(orderId) && isValidOrder(incoming()) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().orderNumber == existing().orderNumber &&
-        incoming().environment == existing().environment &&
-        incoming().idempotencyKey == existing().idempotencyKey &&
+      allow update: if isValidId(orderId) &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+        (!('orderNumber' in existing()) || incoming().orderNumber == existing().orderNumber) &&
+        (!('environment' in existing()) || incoming().environment == existing().environment) &&
+        (!('idempotencyKey' in existing()) || incoming().idempotencyKey == existing().idempotencyKey) &&
         incoming().updatedAt == request.time &&
         (
-          isManagerOrAdmin() ||
+          (isValidOrder(incoming()) && isManagerOrAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'externalOrderId', 'source', 'orderType', 'status', 'paymentStatus',
+            'tableId', 'tableNumber', 'tableSessionId', 'allocationStatus',
+            'allocatedByUid', 'allocatedByName', 'allocatedAt', 'previousTableId',
+            'previousTableNumber', 'tableTransferHistory', 'customerId', 'customerUid',
+            'customerName', 'customerPhone', 'customerEmail', 'deliveryAddress',
+            'deliveryDistanceKm', 'deliveryFee', 'deliveryStatus', 'driverId', 'driverName',
+            'items', 'subtotal', 'discountAmount', 'couponCode', 'gstAmount',
+            'marketplaceCommission', 'total', 'paidAmount', 'refundedAmount', 'notes',
+            'prepTimeMins', 'scheduledFor', 'idempotencyKey', 'inventoryDeducted',
+            'assignedStaffId', 'assignedStaffName', 'statusHistory', 'held',
+            'heldStatus', 'heldAt', 'resumedAt', 'resumedByUid', 'resumedByName',
+            'updatedAt'
+          ])) ||
           (
-            !isOrderTerminal(existing().status) && (
-              (isPosStaff() && incoming().diff(existing()).affectedKeys().hasOnly([
-                'status', 'paymentStatus', 'paidAmount', 'items', 'subtotal', 'discountAmount',
-                'couponCode', 'gstAmount', 'deliveryFee', 'deliveryDistanceKm', 'deliveryAddress',
-                'deliveryStatus', 'driverId', 'driverName', 'total', 'tableId', 'tableNumber',
-                'notes', 'prepTimeMins', 'statusHistory', 'held', 'inventoryDeducted',
-                'assignedStaffId', 'assignedStaffName', 'customerName', 'customerPhone',
-                'customerEmail', 'updatedAt'
+            (!('status' in existing()) || !(existing().status in ['cancelled', 'refunded', 'rejected'])) && (
+              // Explicit table allocation & transfer update (strictly table fields only; validates changed keys cleanly)
+              (isPosStaff() && isValidOrderTableAllocationUpdate(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly([
+                'tableId', 'tableNumber', 'tableSessionId', 'allocationStatus',
+                'allocatedByUid', 'allocatedByName', 'allocatedAt',
+                'previousTableId', 'previousTableNumber', 'tableTransferHistory',
+                'discountAmount', 'deliveryFee', 'gstAmount', 'paidAmount', 'refundedAmount',
+                'statusHistory', 'updatedAt'
               ])) ||
-              (isKitchenStaff() && incoming().diff(existing()).affectedKeys().hasOnly([
-                'status', 'items', 'prepTimeMins', 'statusHistory', 'inventoryDeducted', 'updatedAt'
-              ])) ||
-              (isDriverStaff() && existing().driverId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
-                'status', 'deliveryStatus', 'statusHistory', 'updatedAt'
-              ])) ||
-              (isVerified() && existing().environment == 'test' && existing().customerUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
-                'paymentStatus', 'paidAmount', 'statusHistory', 'updatedAt'
-              ]))
+              (isValidOrder(incoming()) && (
+                (isPosStaff() && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'orderType', 'status', 'paymentStatus', 'paidAmount', 'refundedAmount', 'items', 'subtotal',
+                  'discountAmount', 'couponCode', 'gstAmount', 'deliveryFee', 'deliveryDistanceKm',
+                  'deliveryAddress', 'deliveryStatus', 'driverId', 'driverName', 'total',
+                  'tableId', 'tableNumber', 'tableSessionId', 'allocationStatus', 'allocatedByUid',
+                  'allocatedByName', 'allocatedAt', 'previousTableId', 'previousTableNumber',
+                  'tableTransferHistory', 'notes', 'prepTimeMins', 'statusHistory', 'held',
+                  'heldStatus', 'heldAt', 'resumedAt', 'resumedByUid', 'resumedByName',
+                  'inventoryDeducted', 'assignedStaffId', 'assignedStaffName', 'customerName',
+                  'customerPhone', 'customerEmail', 'updatedAt'
+                ])) ||
+                (!isOrderTerminal(existing().status) && isKitchenStaff() && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'items', 'prepTimeMins', 'statusHistory', 'inventoryDeducted', 'updatedAt'
+                ])) ||
+                (!isOrderTerminal(existing().status) && isDriverStaff() && existing().driverId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'deliveryStatus', 'statusHistory', 'updatedAt'
+                ])) ||
+                (!isOrderTerminal(existing().status) && isVerified() && existing().environment == 'test' && existing().customerUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'paymentStatus', 'paidAmount', 'statusHistory', 'updatedAt'
+                ]))
+              ))
             )
           )
         );
-      allow delete: if isValidId(orderId) && isAdmin() && existing().environment == 'test';
+      allow delete: if isValidId(orderId) && (
+        (isAdmin() && existing().environment == 'test') ||
+        (
+          isPosStaff() &&
+          existing().held == true &&
+          existing().status == 'new' &&
+          existing().paymentStatus == 'unpaid' &&
+          existing().paidAmount == 0 &&
+          existing().refundedAmount == 0 &&
+          !exists(/databases/$(database)/documents/kitchen_tickets/$('kds_' + orderId))
+        )
+      );
     }
 
     match /order_items/{itemId} {
       allow get: if isValidId(itemId) && (isPosStaff() || isKitchenStaff() || isAccountsOrAdmin());
       allow list: if (isPosStaff() || isKitchenStaff() || isAccountsOrAdmin()) && existing().environment in ['production', 'test'];
-      allow create: if isValidId(itemId) && isValidOrderItem(incoming()) &&
+      allow create: if isValidId(itemId) && isValidOrderItemCreate(incoming()) && isValidOrderItem(incoming()) &&
         incoming().createdAt == request.time &&
         existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId)) &&
         (isPosStaff() || isVerified());
       allow update: if isValidId(itemId) && isValidOrderItem(incoming()) &&
         (isPosStaff() || isKitchenStaff()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['completed']);
-      allow delete: if isValidId(itemId) && isAdmin() && existing().environment == 'test';
+      allow delete: if isValidId(itemId) && (
+        (isAdmin() && existing().environment == 'test') ||
+        (
+          isPosStaff() &&
+          (
+            !exists(/databases/$(database)/documents/orders/$(existing().orderId)) ||
+            (
+              get(/databases/$(database)/documents/orders/$(existing().orderId)).data.held == true &&
+              get(/databases/$(database)/documents/orders/$(existing().orderId)).data.status == 'new' &&
+              get(/databases/$(database)/documents/orders/$(existing().orderId)).data.paidAmount == 0
+            )
+          )
+        )
+      );
     }
 
     match /payments/{paymentId} {
       allow get: if isValidId(paymentId) && (isPosStaff() || isAccountsOrAdmin());
       allow list: if (isPosStaff() || isAccountsOrAdmin()) && existing().environment in ['production', 'test'];
-      allow create: if isValidId(paymentId) && isValidPayment(incoming()) &&
+      allow create: if isValidId(paymentId) && isValidPaymentCreate(incoming()) && isValidPayment(incoming()) &&
         incoming().recordedByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         exists(/databases/$(database)/documents/orders/$(incoming().orderId)) &&
@@ -778,7 +993,7 @@ service cloud.firestore {
           (isVerified() && incoming().environment == 'test' && incoming().method == 'online_stripe')
         );
       allow update: if isValidId(paymentId) && isValidPayment(incoming()) && isManagerOrAdmin() &&
-        incoming().createdAt == existing().createdAt &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reference']);
       allow delete: if isValidId(paymentId) && isAdmin() && existing().environment == 'test';
     }
@@ -826,30 +1041,88 @@ service cloud.firestore {
     match /tables/{tableId} {
       allow get: if isValidId(tableId);
       allow list: if true;
-      allow create: if isValidId(tableId) && isValidTable(incoming()) && isManagerOrAdmin() &&
+      allow create: if isValidId(tableId) && isValidTableCreate(incoming()) && isValidTable(incoming()) && isManagerOrAdmin() &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(tableId) && isValidTable(incoming()) &&
+      allow update: if isValidId(tableId) &&
         incoming().updatedAt == request.time &&
         (
-          isManagerOrAdmin() ||
-          (isPosStaff() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentOrderId', 'mergedWith', 'reservationName', 'reservationTime', 'updatedAt']))
+          (isPosStaff() && isValidTableOccupancyUpdate(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'currentOrderId', 'activeSessionId', 'mergedWith', 'mergedTableIds',
+            'reservationName', 'reservationTime', 'occupiedAt', 'updatedAt'
+          ])) ||
+          (isValidTable(incoming()) && (
+            (isManagerOrAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+              'tableNumber', 'label', 'capacity', 'status', 'zone', 'x', 'y',
+              'currentOrderId', 'activeSessionId', 'mergedWith', 'mergedTableIds',
+              'reservationName', 'reservationTime', 'qrToken', 'qrVersion', 'qrEnabled',
+              'occupiedAt', 'updatedAt'
+            ])) ||
+            (isPosStaff() && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'currentOrderId', 'activeSessionId', 'mergedWith', 'mergedTableIds',
+              'reservationName', 'reservationTime', 'occupiedAt', 'updatedAt'
+            ]))
+          ))
         );
       allow delete: if isValidId(tableId) && isManagerOrAdmin();
+    }
+
+    match /table_sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && isVerified() && (
+        isPosStaff() || isKitchenStaff() || isAccountsOrAdmin() ||
+        existing().status in ['open', 'awaiting_payment']
+      );
+      allow list: if isVerified() && (
+        ((isPosStaff() || isKitchenStaff() || isAccountsOrAdmin()) && existing().environment in ['production', 'test'])
+      );
+      allow create: if isValidId(sessionId) && isValidTableSessionCreate(incoming()) && isValidTableSession(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isPosStaff() ||
+          (isVerified() && incoming().status == 'open')
+        );
+      allow update: if isValidId(sessionId) && isValidTableSession(incoming()) &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+        (!('environment' in existing()) || incoming().environment == existing().environment) &&
+        incoming().updatedAt == request.time &&
+        (
+          (isPosStaff() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'tableId', 'tableNumber', 'mergedTableIds', 'mergedTableNumbers',
+            'status', 'orderIds', 'customerName', 'customerPhone',
+            'closedAt', 'closedByUid', 'closedByName', 'closureExceptionReason', 'updatedAt'
+          ])) ||
+          (isVerified() && existing().status == 'open' && incoming().status == 'open' && incoming().diff(existing()).affectedKeys().hasOnly(['orderIds', 'customerName', 'customerPhone', 'updatedAt']))
+        );
+      allow delete: if isValidId(sessionId) && isAdmin() && existing().environment == 'test';
     }
 
     match /kitchen_tickets/{ticketId} {
       allow get: if isValidId(ticketId) && (isPosStaff() || isKitchenStaff());
       allow list: if (isPosStaff() || isKitchenStaff()) && existing().environment in ['production', 'test'];
-      allow create: if isValidId(ticketId) && isValidKitchenTicket(incoming()) &&
+      allow create: if isValidId(ticketId) && isValidKitchenTicketCreate(incoming()) && isValidKitchenTicket(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId)) &&
         (isPosStaff() || (isVerified() && incoming().status == 'new'));
-      allow update: if isValidId(ticketId) && isValidKitchenTicket(incoming()) &&
+      allow update: if isValidId(ticketId) &&
         (isPosStaff() || isKitchenStaff()) &&
-        incoming().createdAt == existing().createdAt &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'items', 'allergyAlerts', 'estimatedMins', 'startedAt', 'readyAt', 'completedAt', 'updatedAt']);
+        (
+          (isPosStaff() && isValidKitchenTicketTableUpdate(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'tableId', 'tableNumber', 'tableSessionId', 'allocationStatus', 'updatedAt'
+          ])) ||
+          (isValidKitchenTicket(incoming()) && (
+            (isManagerOrAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+              'source', 'orderType', 'tableId', 'tableNumber', 'tableSessionId', 'allocationStatus',
+              'status', 'items', 'allergyAlerts', 'estimatedMins', 'startedAt', 'readyAt', 'completedAt', 'updatedAt'
+            ])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'items', 'allergyAlerts', 'estimatedMins', 'tableId', 'tableNumber',
+              'tableSessionId', 'allocationStatus', 'startedAt', 'readyAt', 'completedAt', 'updatedAt'
+            ])
+          ))
+        );
       allow delete: if isValidId(ticketId) && isAdmin() && existing().environment == 'test';
     }
 
@@ -861,16 +1134,19 @@ service cloud.firestore {
         (isPosStaff() && existing().environment in ['production', 'test']) ||
         (isDriverStaff() && existing().driverId == request.auth.uid)
       );
-      allow create: if isValidId(deliveryId) && isValidDelivery(incoming()) &&
+      allow create: if isValidId(deliveryId) && isValidDeliveryCreate(incoming()) && isValidDelivery(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId)) &&
         (isPosStaff() || (isVerified() && incoming().status == 'unassigned'));
       allow update: if isValidId(deliveryId) && isValidDelivery(incoming()) &&
-        incoming().createdAt == existing().createdAt &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
         incoming().updatedAt == request.time &&
         (
-          isPosStaff() ||
+          (isPosStaff() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'driverId', 'driverName', 'customerName', 'customerPhone', 'deliveryAddress',
+            'distanceKm', 'deliveryFee', 'status', 'deliveryNotes', 'proofOfDeliveryNote', 'updatedAt'
+          ])) ||
           (isDriverStaff() && existing().driverId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveryNotes', 'proofOfDeliveryNote', 'updatedAt']))
         );
       allow delete: if isValidId(deliveryId) && isAdmin() && existing().environment == 'test';
@@ -895,12 +1171,15 @@ service cloud.firestore {
     match /ingredients/{ingredientId} {
       allow get: if isValidId(ingredientId) && (isManagerOrAdmin() || isKitchenStaff() || isAccountsOrAdmin());
       allow list: if isManagerOrAdmin() || isKitchenStaff() || isAccountsOrAdmin();
-      allow create: if isValidId(ingredientId) && isValidIngredient(incoming()) && isManagerOrAdmin() &&
+      allow create: if isValidId(ingredientId) && isValidIngredientCreate(incoming()) && isValidIngredient(incoming()) && isManagerOrAdmin() &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(ingredientId) && isValidIngredient(incoming()) &&
         incoming().updatedAt == request.time &&
         (
-          isManagerOrAdmin() ||
+          (isManagerOrAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'category', 'supplierId', 'supplierName', 'unit', 'unitCost',
+            'currentStock', 'minStockLevel', 'expiryDate', 'batchNumber', 'updatedAt'
+          ])) ||
           ((isPosStaff() || isKitchenStaff()) && incoming().diff(existing()).affectedKeys().hasOnly(['currentStock', 'updatedAt']))
         );
       allow delete: if isValidId(ingredientId) && isManagerOrAdmin();
@@ -949,18 +1228,22 @@ service cloud.firestore {
     match /cash_register_shifts/{shiftId} {
       allow get: if isValidId(shiftId) && (isPosStaff() || isAccountsOrAdmin());
       allow list: if (isPosStaff() || isAccountsOrAdmin()) && existing().environment in ['production', 'test'];
-      allow create: if isValidId(shiftId) && isValidCashShift(incoming()) &&
+      allow create: if isValidId(shiftId) && isValidCashShiftCreate(incoming()) && isValidCashShift(incoming()) &&
         isPosStaff() &&
         incoming().staffUid == request.auth.uid &&
         incoming().status == 'open' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(shiftId) && isValidCashShift(incoming()) &&
-        incoming().createdAt == existing().createdAt &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
         incoming().staffUid == existing().staffUid &&
         incoming().updatedAt == request.time &&
         (
-          isManagerOrAdmin() ||
+          (isManagerOrAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'cashSales', 'cashRefunds', 'cashExpenses', 'cashDeposits',
+            'expectedClosing', 'actualCounted', 'variance', 'notes', 'approvedByUid',
+            'approvedByName', 'closedAt', 'updatedAt'
+          ])) ||
           (isPosStaff() && existing().status == 'open' && existing().staffUid == request.auth.uid && incoming().status in ['open', 'closed'] &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cashSales', 'cashRefunds', 'cashExpenses', 'cashDeposits', 'expectedClosing', 'actualCounted', 'variance', 'notes', 'closedAt', 'updatedAt']))
         );

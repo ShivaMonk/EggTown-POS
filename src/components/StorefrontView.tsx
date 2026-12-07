@@ -341,11 +341,31 @@ export const StorefrontView: React.FC = () => {
     addToast,
   } = useApp();
 
-  // Detect Table QR query parameter (?table=T1)
-  const scannedTable = useMemo(() => {
-    if (typeof window === 'undefined') return '';
-    return new URLSearchParams(window.location.search).get('table') || '';
+  // Detect Table QR query parameters (?table=T1&tid=...&token=...)
+  const qrParams = useMemo(() => {
+    if (typeof window === 'undefined') return { table: '', tid: '', token: '' };
+    const p = new URLSearchParams(window.location.search);
+    return {
+      table: (p.get('table') || '').trim(),
+      tid: (p.get('tid') || '').trim(),
+      token: (p.get('token') || '').trim(),
+    };
   }, []);
+
+  const hasQrParam = Boolean(qrParams.table || qrParams.tid);
+  const [verifiedQrTable, setVerifiedQrTable] = useState<{
+    id: string;
+    tableNumber: string;
+    label?: string;
+    capacity?: number;
+    zone?: string;
+    activeSessionId?: string | null;
+  } | null>(null);
+  const [qrValidating, setQrValidating] = useState<boolean>(hasQrParam);
+  const [qrValidationError, setQrValidationError] = useState<string>('');
+  const [activeQrSessionId, setActiveQrSessionId] = useState<string | null>(null);
+
+  const scannedTable = verifiedQrTable?.tableNumber || '';
 
   const [activeCategory, setActiveCategory] = useState('all');
   const [search, setSearch] = useState('');
@@ -366,13 +386,53 @@ export const StorefrontView: React.FC = () => {
 
   // Checkout state
   const [fulfillment, setFulfillment] = useState<'pickup' | 'delivery' | 'dine_in'>(
-    scannedTable ? 'dine_in' : 'pickup'
+    hasQrParam ? 'dine_in' : 'pickup'
   );
-  const [dineInTableInput, setDineInTableInput] = useState(scannedTable);
   const [scheduleType, setScheduleType] = useState<'asap' | 'scheduled'>('asap');
   const [scheduledTime, setScheduledTime] = useState('');
   const [custName, setCustName] = useState(firebaseUser?.displayName || '');
   const [custPhone, setCustPhone] = useState('');
+
+  // Validate scanned Table QR against backend (/api/tables/validate-qr)
+  useEffect(() => {
+    if (!hasQrParam) return;
+    let cancelled = false;
+    setQrValidating(true);
+    setQrValidationError('');
+    fetch('/api/tables/validate-qr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tableId: qrParams.tid || undefined,
+        tableNumber: qrParams.table || undefined,
+        token: qrParams.token || undefined,
+      }),
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        if (cancelled) return;
+        if (data?.valid && data?.table) {
+          setVerifiedQrTable(data.table);
+          setActiveQrSessionId(data.table.activeSessionId || null);
+          setFulfillment('dine_in');
+        } else {
+          setVerifiedQrTable(null);
+          setQrValidationError(
+            data?.error || 'This table QR code could not be verified. Please ask staff for assistance.'
+          );
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setQrValidationError('Could not verify table QR code. Please order as standard dine-in or ask staff.');
+      })
+      .finally(() => {
+        if (!cancelled) setQrValidating(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasQrParam, qrParams.table, qrParams.tid, qrParams.token]);
   const [custEmail, setCustEmail] = useState(firebaseUser?.email || '');
   const [marketingConsent, setMarketingConsent] = useState(false);
 
@@ -997,9 +1057,10 @@ export const StorefrontView: React.FC = () => {
 
       await setDoc(doc(db, 'customers', firebaseUser.uid), profilePayload, { merge: true }).catch(() => {});
 
-      const { orderId, orderNumber, total } = await createOrderAtomic({
+      const isVerifiedQrDineIn = Boolean(verifiedQrTable && fulfillment === 'dine_in');
+      const { orderId, orderNumber, total, tableSessionId } = await createOrderAtomic({
         environment,
-        source: scannedTable ? 'table_qr' : 'website',
+        source: isVerifiedQrDineIn ? 'table_qr' : 'website',
         orderType: fulfillment,
         items: cart,
         discountAmount: totals.discountAmount,
@@ -1008,10 +1069,11 @@ export const StorefrontView: React.FC = () => {
         deliveryAddress: fulfillment === 'delivery' ? deliveryAddress.trim() : undefined,
         deliveryDistanceKm: fulfillment === 'delivery' ? deliveryQuote?.distanceKm : undefined,
         gstRegistered: publicSettings.gstRegistered,
-        tableNumber:
-          fulfillment === 'dine_in'
-            ? dineInTableInput.trim() || scannedTable || undefined
-            : undefined,
+        tableId: isVerifiedQrDineIn ? verifiedQrTable!.id : undefined,
+        tableNumber: isVerifiedQrDineIn ? verifiedQrTable!.tableNumber : undefined,
+        tableSessionId: isVerifiedQrDineIn
+          ? activeQrSessionId || verifiedQrTable!.activeSessionId || undefined
+          : undefined,
         customerUid: firebaseUser.uid,
         customerName: custName.trim(),
         customerPhone: custPhone.trim(),
@@ -1020,16 +1082,23 @@ export const StorefrontView: React.FC = () => {
         actor: userAccount,
       });
 
+      if (isVerifiedQrDineIn && tableSessionId) {
+        setActiveQrSessionId(tableSessionId);
+      }
+
       if (simulateTestOnlinePayment && environment === 'test' && userAccount) {
         await recordOrderPayment({
           order: {
             id: orderId,
             orderNumber,
             environment: 'test',
-            source: scannedTable ? 'table_qr' : 'website',
+            source: isVerifiedQrDineIn ? 'table_qr' : 'website',
             orderType: fulfillment,
             status: 'new',
             paymentStatus: 'unpaid',
+            tableId: isVerifiedQrDineIn ? verifiedQrTable!.id : undefined,
+            tableNumber: isVerifiedQrDineIn ? verifiedQrTable!.tableNumber : undefined,
+            tableSessionId: tableSessionId || undefined,
             items: cart,
             subtotal: totals.subtotal,
             discountAmount: totals.discountAmount,
@@ -1425,14 +1494,17 @@ export const StorefrontView: React.FC = () => {
                 }`}
               >
                 <UtensilsCrossed className="h-3.5 w-3.5 shrink-0" />
-                <span>{scannedTable ? `Dine-In (${scannedTable})` : 'Dine-In'}</span>
+                <span>{verifiedQrTable ? `Table ${verifiedQrTable.tableNumber}` : 'Dine-In'}</span>
               </button>
               <button
                 type="button"
+                disabled={Boolean(verifiedQrTable)}
                 onClick={() => startOrderMode('pickup', false)}
                 className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-bold transition whitespace-nowrap ${
                   fulfillment === 'pickup'
                     ? 'bg-[#0D1729] text-[#FFC107] shadow-2xs'
+                    : verifiedQrTable
+                    ? 'text-slate-300 cursor-not-allowed'
                     : 'text-slate-600 hover:text-[#0D1729] hover:bg-[#FFF8ED]'
                 }`}
               >
@@ -1441,10 +1513,13 @@ export const StorefrontView: React.FC = () => {
               </button>
               <button
                 type="button"
+                disabled={Boolean(verifiedQrTable)}
                 onClick={() => startOrderMode('delivery', false)}
                 className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-bold transition whitespace-nowrap ${
                   fulfillment === 'delivery'
                     ? 'bg-[#0D1729] text-[#FFC107] shadow-2xs'
+                    : verifiedQrTable
+                    ? 'text-slate-300 cursor-not-allowed'
                     : 'text-slate-600 hover:text-[#0D1729] hover:bg-[#FFF8ED]'
                 }`}
               >
@@ -1453,6 +1528,33 @@ export const StorefrontView: React.FC = () => {
               </button>
             </div>
           </div>
+
+          {/* Verified Table QR Banner or Validation Notice */}
+          {verifiedQrTable && (
+            <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[#0D1729] text-white px-3.5 py-2 text-xs border border-[#FFC107]/40 shadow-sm">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="inline-flex h-6 items-center rounded-md bg-[#FFC107] px-2 font-black text-[#0D1729] shrink-0">
+                  TABLE {verifiedQrTable.tableNumber}
+                </span>
+                <span className="font-semibold truncate">
+                  QR Dine-In Verified{verifiedQrTable.zone ? ` · ${verifiedQrTable.zone}` : ''} — Orders go directly to your table
+                </span>
+              </div>
+              <span className="hidden sm:inline text-[11px] text-amber-200 font-medium shrink-0">
+                Ask staff to change tables
+              </span>
+            </div>
+          )}
+          {qrValidating && (
+            <div className="mt-2 rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2 text-xs font-semibold text-amber-900">
+              Verifying table QR code...
+            </div>
+          )}
+          {qrValidationError && !verifiedQrTable && (
+            <div className="mt-2 rounded-xl bg-red-50 border border-red-200 px-3.5 py-2 text-xs font-semibold text-red-700">
+              {qrValidationError}
+            </div>
+          )}
 
           {/* Row 2: Horizontal Left-to-Right Scrollable Category Bar */}
           <div className="relative flex items-center gap-1.5">
@@ -1983,37 +2085,59 @@ export const StorefrontView: React.FC = () => {
                   <div className="space-y-2">
                     <div className="grid grid-cols-3 gap-2">
                       {([
-                        ['dine_in', scannedTable ? `Dine-In (T${scannedTable})` : 'Dine-In'],
+                        ['dine_in', verifiedQrTable ? `Table ${verifiedQrTable.tableNumber}` : 'Dine-In'],
                         ['pickup', 'Takeaway ($0)'],
                         ['delivery', 'Delivery'],
-                      ] as const).map(([f, lbl]) => (
-                        <button
-                          key={f}
-                          type="button"
-                          onClick={() => setFulfillment(f)}
-                          className={`rounded-xl py-2.5 text-xs font-bold border transition ${
-                            fulfillment === f
-                              ? 'bg-[#0D1729] text-[#FFC107] border-[#0D1729]'
-                              : 'border-slate-200 text-slate-700 hover:bg-[#FFF8ED]'
-                          }`}
-                        >
-                          {lbl}
-                        </button>
-                      ))}
+                      ] as const).map(([f, lbl]) => {
+                        const lockedOut = Boolean(verifiedQrTable && f !== 'dine_in');
+                        return (
+                          <button
+                            key={f}
+                            type="button"
+                            disabled={lockedOut}
+                            onClick={() => setFulfillment(f)}
+                            className={`rounded-xl py-2.5 text-xs font-bold border transition ${
+                              fulfillment === f
+                                ? 'bg-[#0D1729] text-[#FFC107] border-[#0D1729]'
+                                : lockedOut
+                                ? 'border-slate-200 text-slate-300 cursor-not-allowed'
+                                : 'border-slate-200 text-slate-700 hover:bg-[#FFF8ED]'
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        );
+                      })}
                     </div>
 
                     {fulfillment === 'dine_in' && (
-                      <div className="flex items-center gap-2 rounded-xl border border-[#0D1729]/15 bg-[#FFF8ED] px-3 py-2 text-xs">
-                        <UtensilsCrossed className="h-4 w-4 text-[#B91C1C] shrink-0" />
-                        <span className="font-semibold text-[#0D1729] shrink-0">Table No.</span>
-                        <input
-                          type="text"
-                          value={dineInTableInput}
-                          onChange={(e) => setDineInTableInput(e.target.value)}
-                          placeholder="e.g. 4 (optional)"
-                          className="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs focus:border-[#0D1729] focus:outline-none"
-                        />
-                      </div>
+                      verifiedQrTable ? (
+                        <div className="flex items-center justify-between gap-2 rounded-xl border border-[#FFC107] bg-[#0D1729] text-white px-3.5 py-2.5 text-xs">
+                          <div className="flex items-center gap-2">
+                            <UtensilsCrossed className="h-4 w-4 text-[#FFC107] shrink-0" />
+                            <div>
+                              <p className="font-extrabold text-[#FFC107]">
+                                Table {verifiedQrTable.tableNumber} (QR Assigned &amp; Locked)
+                              </p>
+                              <p className="text-[11px] text-slate-300">
+                                {activeQrSessionId
+                                  ? 'Additional order will be added to your current table bill.'
+                                  : 'Sent directly to the kitchen for your table. Ask staff to change tables.'}
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-start gap-2 rounded-xl border border-amber-300 bg-[#FFF8ED] px-3 py-2.5 text-xs text-[#0D1729]">
+                          <UtensilsCrossed className="h-4 w-4 text-[#B91C1C] shrink-0 mt-0.5" />
+                          <div>
+                            <p className="font-bold">Dine-In — Table Assigned by Staff</p>
+                            <p className="text-[11px] text-slate-600 mt-0.5">
+                              Your order will go straight to our kitchen and staff will allocate your table upon seating. For instant table linking, scan the QR code on your table.
+                            </p>
+                          </div>
+                        </div>
+                      )
                     )}
                   </div>
 

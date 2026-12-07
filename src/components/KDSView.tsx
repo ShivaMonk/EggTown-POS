@@ -1,22 +1,36 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  Check,
+  CheckCircle2,
   ChefHat,
+  Circle,
   Clock,
+  Download,
+  Eye,
   Flame,
   History,
   Maximize2,
   Minimize2,
   Printer,
   RotateCcw,
+  UtensilsCrossed,
 } from 'lucide-react';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { useApp } from '../contexts/AppContext';
 import { formatBrisbaneTime, toDate } from '../lib/calculations';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { updateOrderStatusSynced } from '../lib/firestoreOps';
-import { Order } from '../types';
+import { db, formatUserFriendlyError, handleFirestoreError, OperationType } from '../lib/firebase';
+import { cleanPayload, updateOrderStatusSynced } from '../lib/firestoreOps';
+import {
+  buildOrderPrintHtml,
+  downloadPdfDocument,
+  generateOrderReceiptPdf,
+  markAutoPrinted,
+  printDocumentHtml,
+  shouldAutoPrint,
+} from '../lib/printPdfService';
+import { formatSourceLabel, isOrderUnassignedDineIn } from '../lib/tableSessionHelpers';
+import { Order, OrderStatus } from '../types';
+import { AssignTableModal } from './AssignTableModal';
 import { ReceiptModal } from './ReceiptModal';
 
 export const KDSView: React.FC = () => {
@@ -25,14 +39,26 @@ export const KDSView: React.FC = () => {
     recipes,
     ingredients,
     publicSettings,
+    privateSettings,
     userAccount,
+    isPosStaff,
+    environment,
     addToast,
   } = useApp();
+
+  const mergedPrintSettings = useMemo(
+    () => ({
+      ...publicSettings,
+      printerConfig: privateSettings?.printerConfig ?? publicSettings.printerConfig,
+    }),
+    [publicSettings, privateSettings]
+  );
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [showCompleted, setShowCompleted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [kotOrder, setKotOrder] = useState<Order | null>(null);
+  const [assigningOrder, setAssigningOrder] = useState<Order | null>(null);
 
   useEffect(() => {
     const t = setInterval(() => setNowMs(Date.now()), 1000);
@@ -55,6 +81,11 @@ export const KDSView: React.FC = () => {
     [orders]
   );
 
+  const unassignedCount = useMemo(
+    () => activeOrders.filter((o) => isOrderUnassignedDineIn(o)).length,
+    [activeOrders]
+  );
+
   const toggleFullscreen = async () => {
     try {
       if (!document.fullscreenElement) {
@@ -71,7 +102,10 @@ export const KDSView: React.FC = () => {
 
   const toggleItemCompleted = async (order: Order, lineId: string) => {
     const nextItems = order.items.map((item) =>
-      item.lineId === lineId ? { ...item, completed: !item.completed } : item
+      cleanPayload({
+        ...(item as unknown as Record<string, unknown>),
+        completed: item.lineId === lineId ? !item.completed : Boolean(item.completed),
+      })
     );
     try {
       await updateDoc(doc(db, 'orders', order.id), {
@@ -79,26 +113,84 @@ export const KDSView: React.FC = () => {
         updatedAt: serverTimestamp(),
       });
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
+      try {
+        handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
+      } catch (wrappedErr) {
+        addToast('error', formatUserFriendlyError(wrappedErr, 'Unable to update item status.'));
+      }
     }
   };
 
-  const advanceOrder = async (order: Order, nextStatus: 'accepted' | 'preparing' | 'ready' | 'completed') => {
+  const handlePrintKot = async (order: Order) => {
+    const htmlBody = buildOrderPrintHtml({
+      order,
+      settings: mergedPrintSettings,
+      format: 'kot',
+      staffName: userAccount?.displayName,
+    });
+    const res = await printDocumentHtml({
+      title: `KOT #${order.orderNumber}`,
+      htmlBody,
+      paperSize: 'kot',
+      marginMm: mergedPrintSettings.printerConfig?.printableMarginMm ?? 3,
+      copies: mergedPrintSettings.printerConfig?.kitchenTicketCopies ?? 1,
+      localBridgeUrl: mergedPrintSettings.printerConfig?.localBridgeUrl,
+    });
+    addToast(res.ok ? 'success' : 'warning', res.message);
+  };
+
+  const handleDownloadKotPdf = async (order: Order) => {
+    try {
+      const { doc: pdfDoc, filename } = await generateOrderReceiptPdf({
+        order,
+        settings: mergedPrintSettings,
+        format: 'kot',
+        staffName: userAccount?.displayName,
+      });
+      const res = downloadPdfDocument(pdfDoc, filename);
+      addToast(res.ok ? 'success' : 'warning', res.message);
+    } catch (err) {
+      addToast('error', err instanceof Error ? err.message : 'Failed to generate KOT PDF.');
+    }
+  };
+
+  const advanceOrder = async (order: Order, nextStatus: OrderStatus) => {
     if (!userAccount) return;
     try {
       const res = await updateOrderStatusSynced({
         order,
         nextStatus,
         actor: userAccount,
+        note:
+          order.orderType === 'dine_in' && nextStatus === 'collected'
+            ? 'Kitchen marked order served (table remains open until paid & closed)'
+            : undefined,
         recipes,
         ingredients,
       });
+      const label =
+        order.orderType === 'dine_in' && nextStatus === 'collected'
+          ? 'SERVED (Cleared from KDS · Table remains open)'
+          : nextStatus.replace('_', ' ').toUpperCase();
       addToast(
         'success',
-        `#${order.orderNumber} -> ${nextStatus.toUpperCase()}${
+        `#${order.orderNumber} -> ${label}${
           res.deductedCount > 0 ? ` (${res.deductedCount} ingredients deducted)` : ''
         }`
       );
+
+      // Optional auto-print KOT on Accept (deduplicated per order)
+      const pCfg = mergedPrintSettings.printerConfig;
+      if (
+        order.status === 'new' &&
+        nextStatus === 'accepted' &&
+        pCfg?.autoPrintKitchenTicket &&
+        !pCfg?.manualPrintMode &&
+        shouldAutoPrint(`kot_accept_${order.id}`)
+      ) {
+        markAutoPrinted(`kot_accept_${order.id}`);
+        void handlePrintKot(order);
+      }
     } catch (err) {
       addToast('error', err instanceof Error ? err.message : 'Kitchen update failed.');
     }
@@ -128,13 +220,19 @@ export const KDSView: React.FC = () => {
             <h1 className="font-display text-lg sm:text-xl font-bold text-white truncate">
               Kitchen Display · Egg Town
             </h1>
-            <p className="text-xs text-slate-400">
-              Active Tickets: <strong className="text-[#F5B700] font-mono">{activeOrders.length}</strong> · Tap items to bump
+            <p className="text-xs text-slate-300">
+              Active Tickets: <strong className="text-[#F5B700] font-mono">{activeOrders.length}</strong> · Tap an item to mark it as ready (tap again to undo)
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 w-full sm:w-auto">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          {unassignedCount > 0 && (
+            <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-2 text-xs font-extrabold text-slate-950">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              {unassignedCount} Unassigned Dine-In
+            </span>
+          )}
           <button
             type="button"
             onClick={() => setShowCompleted((v) => !v)}
@@ -145,7 +243,7 @@ export const KDSView: React.FC = () => {
             }`}
           >
             <History className="h-4 w-4 shrink-0" />
-            {showCompleted ? 'Back to Live Tickets' : `Recall Completed (${completedOrders.length})`}
+            {showCompleted ? 'Back to Live Tickets' : `Recall Served / Completed (${completedOrders.length})`}
           </button>
           <button
             type="button"
@@ -172,6 +270,9 @@ export const KDSView: React.FC = () => {
           <div className="grid sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
             {activeOrders.map((order) => {
               const timer = formatElapsed(order);
+              const unassigned = isOrderUnassignedDineIn(order);
+              const readyCount = order.items.filter((i) => i.completed).length;
+
               const headerBg =
                 order.status === 'ready'
                   ? 'bg-emerald-600 text-white'
@@ -188,29 +289,85 @@ export const KDSView: React.FC = () => {
               return (
                 <div
                   key={order.id}
-                  className="flex flex-col rounded-xl border border-white/15 bg-[#0F1E3B] overflow-hidden"
+                  className={`flex flex-col rounded-xl border bg-[#0F1E3B] overflow-hidden ${
+                    unassigned ? 'border-amber-400/80 ring-1 ring-amber-400/40' : 'border-white/15'
+                  }`}
                 >
                   {/* Ticket Header */}
                   <div className={`px-4 py-3 ${headerBg}`}>
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-lg font-extrabold">#{order.orderNumber}</span>
                       <span className="inline-flex items-center gap-1 font-mono text-sm font-bold tabular-nums">
                         <Clock className="h-3.5 w-3.5" />
                         {timer.label}
                       </span>
                     </div>
-                    <div className="mt-1 flex items-center justify-between text-xs opacity-90">
-                      <span className="font-bold uppercase">
-                        {order.source} · {order.orderType.replace('_', ' ')}
-                        {order.tableNumber ? ` · T${order.tableNumber}` : ''}
+                    <div className="mt-1 flex items-center justify-between gap-2 text-xs">
+                      <span className="font-bold uppercase truncate">
+                        {formatSourceLabel(order.source)} · {order.orderType.replace('_', ' ')}
                       </span>
-                      <span>In {formatBrisbaneTime(order.createdAt)}</span>
+                      <span className="shrink-0 opacity-90">In {formatBrisbaneTime(order.createdAt)}</span>
                     </div>
                   </div>
 
-                  {/* Verified Allergy Banner (Only confirmed allergies!) */}
+                  {/* Prominent Dine-In Table Allocation Strip */}
+                  {order.orderType === 'dine_in' && (
+                    <div
+                      className={`px-3.5 py-2 flex items-center justify-between gap-2 border-b text-xs ${
+                        unassigned
+                          ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                          : 'bg-[#132347] border-white/10 text-white'
+                      }`}
+                    >
+                      {unassigned ? (
+                        <>
+                          <span className="inline-flex items-center gap-1.5 font-extrabold uppercase text-amber-300">
+                            <AlertTriangle className="h-4 w-4 shrink-0" />
+                            UNASSIGNED TABLE
+                          </span>
+                          {isPosStaff && (
+                            <button
+                              type="button"
+                              onClick={() => setAssigningOrder(order)}
+                              className="rounded-md bg-[#F5B700] px-2.5 py-1 text-[11px] font-extrabold text-[#0B162C] hover:bg-[#FFD13B] shrink-0"
+                            >
+                              Assign Table
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <span className="inline-flex items-center gap-1.5 font-extrabold text-[#F5B700]">
+                            <UtensilsCrossed className="h-3.5 w-3.5" />
+                            TABLE {order.tableNumber}
+                          </span>
+                          {isPosStaff && (
+                            <button
+                              type="button"
+                              onClick={() => setAssigningOrder(order)}
+                              className="text-[11px] font-semibold text-slate-300 hover:text-white underline"
+                            >
+                              Change
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Guest Name / Progress Hint */}
+                  <div className="px-3.5 pt-2 pb-1 flex items-center justify-between text-[11px] text-slate-400">
+                    <span className="truncate">
+                      {order.customerName ? `Guest: ${order.customerName}` : 'Tap an item to mark it as ready'}
+                    </span>
+                    <span className="font-mono font-bold text-emerald-400 shrink-0">
+                      {readyCount}/{order.items.length} ready
+                    </span>
+                  </div>
+
+                  {/* Verified Allergy Banner */}
                   {verifiedAllergies.length > 0 && (
-                    <div className="bg-red-950/90 border-b border-red-500/40 px-4 py-2 text-xs text-red-200 flex items-start gap-2">
+                    <div className="mx-3 mt-1 rounded-lg bg-red-950/90 border border-red-500/40 px-3 py-2 text-xs text-red-200 flex items-start gap-2">
                       <AlertTriangle className="h-4 w-4 text-red-400 shrink-0 mt-0.5" />
                       <div>
                         <p className="font-bold uppercase text-red-300">Confirmed Allergy Alert</p>
@@ -219,26 +376,39 @@ export const KDSView: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Line Items */}
+                  {/* Line Items — Tap to Mark Ready / Undo */}
                   <div className="flex-1 divide-y divide-white/10 p-3 space-y-1">
                     {order.items.map((item) => (
                       <button
                         key={item.lineId}
                         type="button"
                         onClick={() => toggleItemCompleted(order, item.lineId)}
-                        className={`w-full text-left py-2 px-2 rounded-lg transition ${
-                          item.completed ? 'opacity-45 line-through bg-emerald-950/30' : 'hover:bg-white/5'
+                        className={`w-full text-left py-2.5 px-2.5 rounded-lg transition ${
+                          item.completed
+                            ? 'bg-emerald-950/55 border border-emerald-500/40'
+                            : 'hover:bg-white/5 border border-transparent'
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <span className="text-sm font-bold text-white">
+                          <span
+                            className={`text-sm font-bold ${
+                              item.completed ? 'text-emerald-200 line-through opacity-80' : 'text-white'
+                            }`}
+                          >
                             <span className="text-[#F5B700] font-mono mr-1.5">{item.quantity}x</span>
                             {item.productName}
                           </span>
-                          {item.completed && <Check className="h-4 w-4 text-emerald-400 shrink-0" />}
+                          {item.completed ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-extrabold text-emerald-300 shrink-0">
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                              Ready
+                            </span>
+                          ) : (
+                            <Circle className="h-4 w-4 text-slate-500 shrink-0 mt-0.5" />
+                          )}
                         </div>
                         {item.spiceLevel && item.spiceLevel !== 'none' && (
-                          <p className="mt-0.5 text-xs font-bold uppercase text-amber-300 flex items-center gap-1">
+                          <p className="mt-1 text-xs font-bold uppercase text-amber-300 flex items-center gap-1">
                             <Flame className="h-3 w-3" /> Spice: {item.spiceLevel}
                           </p>
                         )}
@@ -262,15 +432,31 @@ export const KDSView: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Action Footer */}
-                  <div className="p-3 border-t border-white/10 flex items-center gap-2">
+                  {/* Action Footer — Kitchen completion is strictly separate from payment & table closure */}
+                  <div className="p-3 border-t border-white/10 flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setKotOrder(order)}
-                      className="rounded-lg border border-white/15 bg-[#132347] p-2.5 text-slate-300 hover:text-white"
+                      onClick={() => handlePrintKot(order)}
+                      className="rounded-lg border border-white/15 bg-[#132347] p-2.5 text-slate-200 hover:bg-[#1E335E] hover:text-white"
                       title="Print Kitchen Ticket"
                     >
                       <Printer className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadKotPdf(order)}
+                      className="rounded-lg border border-white/15 bg-[#132347] p-2.5 text-[#F5B700] hover:bg-[#1E335E]"
+                      title="Download Kitchen Ticket PDF"
+                    >
+                      <Download className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setKotOrder(order)}
+                      className="rounded-lg border border-white/15 bg-[#132347] p-2.5 text-slate-300 hover:bg-[#1E335E] hover:text-white"
+                      title="Preview KOT / Reprint Options"
+                    >
+                      <Eye className="h-4 w-4" />
                     </button>
 
                     {order.status === 'new' && (
@@ -303,10 +489,17 @@ export const KDSView: React.FC = () => {
                     {order.status === 'ready' && (
                       <button
                         type="button"
-                        onClick={() => advanceOrder(order, 'completed')}
+                        onClick={() =>
+                          advanceOrder(
+                            order,
+                            order.orderType === 'dine_in' ? 'collected' : 'completed'
+                          )
+                        }
                         className="flex-1 rounded-lg bg-white py-2.5 text-xs font-extrabold text-[#0B162C] hover:bg-slate-200"
                       >
-                        Bump / Complete
+                        {order.orderType === 'dine_in'
+                          ? 'Mark Served & Clear KDS'
+                          : 'Handed Off / Clear KDS'}
                       </button>
                     )}
                   </div>
@@ -319,14 +512,21 @@ export const KDSView: React.FC = () => {
         <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {completedOrders.length === 0 ? (
             <p className="col-span-full py-12 text-center text-sm text-slate-400">
-              No completed tickets to recall yet.
+              No served or completed tickets to recall yet.
             </p>
           ) : (
             completedOrders.map((order) => (
               <div key={order.id} className="rounded-xl border border-white/15 bg-[#0F1E3B] p-4 space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="font-mono text-base font-bold text-[#F5B700]">#{order.orderNumber}</span>
-                  <span className="text-xs text-slate-400 uppercase">{order.status}</span>
+                  <span className="font-mono text-base font-bold text-[#F5B700]">
+                    #{order.orderNumber}
+                    {order.tableNumber ? ` · T${order.tableNumber}` : ''}
+                  </span>
+                  <span className="text-xs text-slate-400 uppercase">
+                    {order.orderType === 'dine_in' && order.status === 'collected'
+                      ? 'Served'
+                      : order.status.replace('_', ' ')}
+                  </span>
                 </div>
                 <div className="text-xs text-slate-300 space-y-1">
                   {order.items.map((i) => (
@@ -352,9 +552,18 @@ export const KDSView: React.FC = () => {
       {kotOrder && (
         <ReceiptModal
           order={kotOrder}
-          settings={publicSettings}
+          settings={mergedPrintSettings}
+          environment={environment}
+          staffName={userAccount?.displayName}
           initialMode="kot"
           onClose={() => setKotOrder(null)}
+        />
+      )}
+
+      {assigningOrder && (
+        <AssignTableModal
+          order={assigningOrder}
+          onClose={() => setAssigningOrder(null)}
         />
       )}
     </div>

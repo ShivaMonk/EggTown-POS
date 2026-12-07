@@ -1,32 +1,48 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowRightLeft,
   Banknote,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   CreditCard,
+  FileDown,
   Flame,
+  GitMerge,
+  History,
+  Layers,
+  Loader2,
+  Lock,
   Maximize2,
   Minimize2,
   Minus,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   PauseCircle,
   PlayCircle,
   Plus,
+  Printer,
   Receipt,
   RotateCcw,
   Search,
+  Send,
   ShoppingCart,
   SlidersHorizontal,
+  Sparkles,
   Split,
   Tag,
   Trash2,
   Truck,
   User,
+  Users,
   Utensils,
   X,
 } from 'lucide-react';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { useApp } from '../contexts/AppContext';
 import {
   calculateOrderTotals,
@@ -35,8 +51,39 @@ import {
   generateId,
   roundMoney,
 } from '../lib/calculations';
-import { createOrderAtomic, recordOrderPayment } from '../lib/firestoreOps';
+import { db, formatUserFriendlyError } from '../lib/firebase';
 import {
+  addItemsToTableSessionAtomic,
+  createOrderAtomic,
+  deleteHeldOrderAtomic,
+  deleteMultipleHeldOrdersAtomic,
+  markTableCleanedAtomic,
+  recordOrderPayment,
+  resumeHeldOrderAtomic,
+  submitResumedOrderAtomic,
+  updateHeldOrderDraftAtomic,
+} from '../lib/firestoreOps';
+import { isActiveHeldOrder } from '../lib/heldOrderHelpers';
+import {
+  buildOrderPrintHtml,
+  downloadPdfDocument,
+  generateTableBillPdf,
+  markAutoPrinted,
+  printDocumentHtml,
+  shouldAutoPrint,
+} from '../lib/printPdfService';
+import {
+  computeTableLiveSummary,
+  formatOccupancyDuration,
+  formatSourceLabel,
+  getOrderOutstanding,
+  isOrderCancelledOrVoid,
+  isOrderUnassignedDineIn,
+  TABLE_STATUS_META,
+  TableLiveSummary,
+} from '../lib/tableSessionHelpers';
+import {
+  DiningTable,
   MenuProduct,
   Order,
   OrderItem,
@@ -45,7 +92,23 @@ import {
   SelectedAddon,
   SpiceLevel,
 } from '../types';
+import { AssignTableModal } from './AssignTableModal';
+import { ExpandedTableOrderModal, getKitchenStatusBadge } from './ExpandedTableOrderModal';
+import { BulkDeleteResult, HeldOrdersManager } from './HeldOrdersManager';
+import {
+  POSActiveTablesTab,
+  POSLiveOrdersTab,
+  POSUnassignedDineInTab,
+  PosWorkspaceTab,
+} from './POSWorkspacePanels';
 import { ReceiptModal } from './ReceiptModal';
+import {
+  CloseTableModal,
+  MergeTablesModal,
+  TableOrderHistoryModal,
+  TablePaymentModal,
+  TransferTableModal,
+} from './TableActionModals';
 
 interface SplitPaymentRow {
   id: string;
@@ -73,30 +136,68 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
     products,
     modifiers,
     tables,
+    tableSessions,
+    payments,
     coupons,
     orders,
+    kitchenTickets,
     publicSettings,
+    privateSettings,
     userAccount,
     environment,
     addToast,
     activeTableForPos,
     setActiveTableForPos,
+    posInitialTab,
+    setPosInitialTab,
+    unassignedDineInCount,
+    setActiveSection,
   } = useApp();
 
+  const mergedPrintSettings = useMemo(
+    () => ({ ...publicSettings, printerConfig: privateSettings.printerConfig }),
+    [publicSettings, privateSettings.printerConfig]
+  );
+
+  const productImageMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of products) {
+      if (p.imageUrl) map.set(p.id, p.imageUrl);
+    }
+    return map;
+  }, [products]);
+
+  const [workspaceTab, setWorkspaceTab] = useState<PosWorkspaceTab>('new_order');
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Cart & Order State
+  // Cart & Order State (for New Order OR unsent New Items on an occupied table)
   const [cart, setCart] = useState<OrderItem[]>([]);
+  const [draftCartsByKey, setDraftCartsByKey] = useState<Record<string, OrderItem[]>>({});
   const [orderType, setOrderType] = useState<OrderType>('pickup');
   const [selectedTableId, setSelectedTableId] = useState<string>('');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [customerEmail, setCustomerEmail] = useState('');
   const [orderNotes, setOrderNotes] = useState('');
+  const [resumedOrderId, setResumedOrderId] = useState<string | null>(null);
   const [resumedOrderNumber, setResumedOrderNumber] = useState<string | null>(null);
-  const [showCustomerDetails, setShowCustomerDetails] = useState(true);
+  const [pendingResumeOrder, setPendingResumeOrder] = useState<{
+    order: Order;
+    openPaymentImmediately: boolean;
+  } | null>(null);
+  const [confirmDiscardResumed, setConfirmDiscardResumed] = useState(false);
+  const [showCustomerDetails, setShowCustomerDetails] = useState(false);
   const [showDiscountRow, setShowDiscountRow] = useState(false);
+  const [showMoreTableActions, setShowMoreTableActions] = useState(false);
+  const [expandedTableModal, setExpandedTableModal] = useState(false);
+
+  // Real-time dedicated Firestore listener for selected table session orders
+  const [liveTableOrdersOverride, setLiveTableOrdersOverride] = useState<Order[] | null>(null);
+  const [tableLoading, setTableLoading] = useState(false);
+  const [tableSyncError, setTableSyncError] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Quick-add tactile visual feedback
   const [recentlyAddedId, setRecentlyAddedId] = useState<string | null>(null);
@@ -121,7 +222,7 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
   const [customInstructions, setCustomInstructions] = useState('');
   const [customQty, setCustomQty] = useState(1);
 
-  // Payment & Split Bill Modal
+  // Payment & Split Bill Modal (for fresh orders)
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [splitWays, setSplitWays] = useState(1);
   const [splitPayments, setSplitPayments] = useState<SplitPaymentRow[]>([]);
@@ -132,19 +233,140 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [idempotencyKey, setIdempotencyKey] = useState(() => generateId('pos'));
 
-  // Held Orders Drawer, Mobile/Portrait Tablet Order Sheet & Receipt Modal
+  // Held Orders Drawer, Mobile/Portrait Tablet Order Sheet & Receipt Modals
   const [showHeldModal, setShowHeldModal] = useState(false);
   const [mobileTicketOpen, setMobileTicketOpen] = useState(false);
   const [receiptOrder, setReceiptOrder] = useState<Order | null>(null);
+  const [receiptTableModal, setReceiptTableModal] = useState<{
+    summary: TableLiveSummary;
+    draftNewItems: OrderItem[];
+    draftNewSubtotal: number;
+  } | null>(null);
+
+  // Table Action Modals & Assign Table Modal
+  const [assigningOrder, setAssigningOrder] = useState<Order | null>(null);
+  const [tablePaymentModal, setTablePaymentModal] = useState<{
+    summary: TableLiveSummary;
+    split?: boolean;
+  } | null>(null);
+  const [transferModalSummary, setTransferModalSummary] = useState<TableLiveSummary | null>(null);
+  const [mergeModalSummary, setMergeModalSummary] = useState<TableLiveSummary | null>(null);
+  const [closeModalSummary, setCloseModalSummary] = useState<TableLiveSummary | null>(null);
+  const [historyModalSummary, setHistoryModalSummary] = useState<TableLiveSummary | null>(null);
+
+  // Tick occupancy duration every 30s
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 30000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Draft key helper so unsent items NEVER bleed across tables when switching
+  const getDraftKey = (mode: OrderType, tId: string) =>
+    mode === 'dine_in' && tId ? `table:${tId}` : `mode:${mode}`;
+
+  const switchTableSafely = (nextTableId: string, forceDineIn = true) => {
+    const prevKey = getDraftKey(orderType, selectedTableId);
+    const nextMode: OrderType = forceDineIn ? 'dine_in' : orderType;
+    const nextKey = getDraftKey(nextMode, nextTableId);
+
+    if (prevKey !== nextKey) {
+      if (cart.length > 0) {
+        setDraftCartsByKey((prev) => ({ ...prev, [prevKey]: cart }));
+        const prevTable = tables.find((t) => t.id === selectedTableId);
+        if (orderType === 'dine_in' && prevTable) {
+          addToast(
+            'info',
+            `Preserved ${cart.length} unsent draft item(s) for Table ${prevTable.tableNumber}.`
+          );
+        }
+      } else {
+        setDraftCartsByKey((prev) => {
+          if (!(prevKey in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[prevKey];
+          return copy;
+        });
+      }
+      const restoredDraft = draftCartsByKey[nextKey] ?? [];
+      setCart(restoredDraft);
+      setManualDiscount(0);
+      setAppliedCouponCode('');
+      setCouponInput('');
+      setOrderNotes('');
+      setIdempotencyKey(generateId('pos'));
+    }
+
+    if (forceDineIn) setOrderType('dine_in');
+    setSelectedTableId(nextTableId);
+    // Keep customer details collapsed by default when selecting a table to maximize visible food items
+    setShowCustomerDetails(false);
+    setShowMoreTableActions(false);
+    setWorkspaceTab('new_order');
+  };
+
+  const handleOrderTypeChange = (nextMode: OrderType) => {
+    const prevKey = getDraftKey(orderType, selectedTableId);
+    const nextKey = getDraftKey(nextMode, nextMode === 'dine_in' ? selectedTableId : '');
+    if (prevKey !== nextKey) {
+      if (cart.length > 0) {
+        setDraftCartsByKey((prev) => ({ ...prev, [prevKey]: cart }));
+      }
+      setCart(draftCartsByKey[nextKey] ?? []);
+    }
+    setOrderType(nextMode);
+  };
 
   useEffect(() => {
     if (activeTableForPos) {
-      setOrderType('dine_in');
-      setSelectedTableId(activeTableForPos.id);
-      setShowCustomerDetails(true);
+      switchTableSafely(activeTableForPos.id, true);
       setActiveTableForPos(null);
     }
-  }, [activeTableForPos, setActiveTableForPos]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTableForPos]);
+
+  useEffect(() => {
+    if (posInitialTab) {
+      setWorkspaceTab(posInitialTab);
+      setPosInitialTab(null);
+    }
+  }, [posInitialTab, setPosInitialTab]);
+
+  // Dedicated real-time Firestore listener when a Dine-In table is selected (properly unsubscribes on table switch)
+  useEffect(() => {
+    if (orderType !== 'dine_in' || !selectedTableId) {
+      setLiveTableOrdersOverride(null);
+      setTableLoading(false);
+      setTableSyncError('');
+      return;
+    }
+
+    setTableLoading(true);
+    setTableSyncError('');
+    const q = query(
+      collection(db, 'orders'),
+      where('environment', '==', environment),
+      where('orderType', '==', 'dine_in')
+    );
+
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const fetched = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Order, 'id'>) }));
+        setLiveTableOrdersOverride(fetched);
+        setTableLoading(false);
+        setTableSyncError('');
+      },
+      (err) => {
+        console.warn('POS live table listener error:', err);
+        setTableLoading(false);
+        setTableSyncError('Live sync issue while fetching table orders — showing cached session data.');
+      }
+    );
+
+    return () => {
+      unsub();
+    };
+  }, [orderType, selectedTableId, environment]);
 
   // Escape key exits full-screen POS mode cleanly
   useEffect(() => {
@@ -158,15 +380,74 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isFullscreen, onToggleFullscreen, showPaymentModal, customizingProduct, showHeldModal, receiptOrder]);
 
-  // Ensure delivery details stay expanded when Delivery is selected
+  // Ensure delivery details stay expanded when Delivery is selected; keep collapsed for occupied tables
   useEffect(() => {
-    if (orderType === 'delivery' || orderType === 'dine_in') {
+    if (orderType === 'delivery') {
       setShowCustomerDetails(true);
+    } else if (orderType === 'dine_in') {
+      setShowCustomerDetails(false);
     }
   }, [orderType]);
 
+  const effectiveOrdersForTables = useMemo(() => {
+    if (!liveTableOrdersOverride) return orders;
+    const byId = new Map<string, Order>();
+    for (const o of orders) byId.set(o.id, o);
+    for (const o of liveTableOrdersOverride) byId.set(o.id, o);
+    return Array.from(byId.values());
+  }, [orders, liveTableOrdersOverride]);
+
+  const sortedTableSummaries = useMemo(() => {
+    return [...tables]
+      .sort((a, b) => a.tableNumber.localeCompare(b.tableNumber, undefined, { numeric: true }))
+      .map((t) =>
+        computeTableLiveSummary({
+          table: t,
+          allTables: tables,
+          orders: effectiveOrdersForTables,
+          tableSessions,
+          payments,
+          nowMs,
+        })
+      );
+  }, [tables, effectiveOrdersForTables, tableSessions, payments, nowMs]);
+
+  const selectedTableSummary = useMemo<TableLiveSummary | null>(() => {
+    if (orderType !== 'dine_in' || !selectedTableId) return null;
+    return sortedTableSummaries.find((s) => s.table.id === selectedTableId) ?? null;
+  }, [orderType, selectedTableId, sortedTableSummaries]);
+
+  const isOccupiedTableMode = Boolean(
+    selectedTableSummary &&
+      (selectedTableSummary.activeOrders.length > 0 || selectedTableSummary.activeSession)
+  );
+
+  const occupiedTablesCount = useMemo(
+    () =>
+      sortedTableSummaries.filter(
+        (s) => s.activeOrders.length > 0 || Boolean(s.activeSession)
+      ).length,
+    [sortedTableSummaries]
+  );
+
+  const unassignedDineInOrders = useMemo(
+    () => orders.filter((o) => isOrderUnassignedDineIn(o)),
+    [orders]
+  );
+
+  const liveActiveOrdersCount = useMemo(
+    () =>
+      orders.filter(
+        (o) =>
+          !o.held &&
+          !isOrderCancelledOrVoid(o) &&
+          (o.status !== 'completed' || getOrderOutstanding(o) > 0)
+      ).length,
+    [orders]
+  );
+
   const heldOrders = useMemo(
-    () => orders.filter((o) => o.held && o.status === 'new'),
+    () => orders.filter((o) => isActiveHeldOrder(o)),
     [orders]
   );
 
@@ -457,11 +738,25 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
     addToast('success', `Coupon ${match.code} applied.`);
   };
 
-  const resetCart = () => {
+  // Clear Order strictly clears ONLY unsent draft items — NEVER deletes existing confirmed orders!
+  // If a resumed held draft is currently loaded, optionally deletes that unsubmitted draft from Firestore.
+  const resetCart = async (opts?: { discardResumedFromFirestore?: boolean }) => {
+    const activeResumedId = resumedOrderId;
+    const activeResumedNumber = resumedOrderNumber;
+    const key = getDraftKey(orderType, selectedTableId);
+
     setCart([]);
-    setCustomerName('');
-    setCustomerPhone('');
-    setCustomerEmail('');
+    setDraftCartsByKey((prev) => {
+      if (!(key in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[key];
+      return copy;
+    });
+    if (!isOccupiedTableMode) {
+      setCustomerName('');
+      setCustomerPhone('');
+      setCustomerEmail('');
+    }
     setOrderNotes('');
     setDeliveryAddress('');
     setManualDistanceKm('');
@@ -473,8 +768,312 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
     setManualDiscount(0);
     setSplitPayments([]);
     setSplitWays(1);
+    setResumedOrderId(null);
     setResumedOrderNumber(null);
     setIdempotencyKey(generateId('pos'));
+
+    if (opts?.discardResumedFromFirestore && activeResumedId && userAccount) {
+      const targetOrder = orders.find((o) => o.id === activeResumedId);
+      if (targetOrder && targetOrder.held && targetOrder.status === 'new') {
+        try {
+          await deleteHeldOrderAtomic({
+            order: targetOrder,
+            actor: userAccount,
+            kitchenTickets,
+            tables,
+            allOrders: orders,
+            tableSessions,
+            reason: 'Cleared resumed held draft from POS cart',
+          });
+          addToast(
+            'info',
+            `Removed held draft #${activeResumedNumber || targetOrder.orderNumber} from Firestore.`
+          );
+        } catch (err) {
+          addToast(
+            'warning',
+            formatUserFriendlyError(err, 'Cart cleared, but draft could not be deleted from database.')
+          );
+        }
+      }
+    }
+  };
+
+  const handleDeleteHeldOrder = async (order: Order) => {
+    if (!userAccount) return;
+    try {
+      const { releasedTableNumber } = await deleteHeldOrderAtomic({
+        order,
+        actor: userAccount,
+        kitchenTickets,
+        tables,
+        allOrders: orders,
+        tableSessions,
+        reason: 'Deleted held order from Held Orders manager',
+      });
+      if (resumedOrderId === order.id) {
+        await resetCart({ discardResumedFromFirestore: false });
+      }
+      addToast(
+        'success',
+        `Held order #${order.orderNumber} removed permanently.${
+          releasedTableNumber ? ` Table ${releasedTableNumber} reservation released.` : ''
+        }`
+      );
+    } catch (err) {
+      addToast(
+        'error',
+        formatUserFriendlyError(err, 'Unable to remove held order. Please check your permissions.')
+      );
+    }
+  };
+
+  const handleDeleteManyHeldOrders = async (
+    targetOrders: Order[],
+    reason: string
+  ): Promise<BulkDeleteResult> => {
+    if (!userAccount) {
+      return { deletedIds: [], deletedNumbers: [], skipped: [] };
+    }
+    const result = await deleteMultipleHeldOrdersAtomic({
+      orders: targetOrders,
+      actor: userAccount,
+      kitchenTickets,
+      tables,
+      allOrders: orders,
+      tableSessions,
+      reason,
+    });
+    if (resumedOrderId && result.deletedIds.includes(resumedOrderId)) {
+      await resetCart({ discardResumedFromFirestore: false });
+    }
+    if (result.deletedIds.length > 0) {
+      addToast(
+        'success',
+        `Removed ${result.deletedIds.length} held order draft${result.deletedIds.length === 1 ? '' : 's'}.`
+      );
+    }
+    if (result.skipped.length > 0) {
+      addToast(
+        'warning',
+        `${result.skipped.length} record(s) were protected and could not be deleted.`
+      );
+    }
+    return result;
+  };
+
+  const applyResumeOrderToCart = async (
+    ho: Order,
+    openPaymentImmediately = false
+  ) => {
+    if (!userAccount) return;
+    setSubmitting(true);
+    try {
+      await resumeHeldOrderAtomic({ order: ho, actor: userAccount });
+      setCart(ho.items);
+      setOrderType(ho.orderType);
+      setSelectedTableId(ho.orderType === 'dine_in' && ho.tableId ? ho.tableId : '');
+      setCustomerName(ho.customerName || '');
+      setCustomerPhone(ho.customerPhone || '');
+      setCustomerEmail(ho.customerEmail || '');
+      setDeliveryAddress(ho.deliveryAddress || '');
+      setManualDistanceKm(ho.deliveryDistanceKm != null ? String(ho.deliveryDistanceKm) : '');
+      setDeliveryFee(ho.deliveryFee || 0);
+      setManualDiscount(ho.discountAmount || 0);
+      setAppliedCouponCode(ho.couponCode || '');
+      setCouponInput(ho.couponCode || '');
+      setOrderNotes(ho.notes || '');
+      setResumedOrderId(ho.id);
+      setResumedOrderNumber(ho.orderNumber);
+      setIdempotencyKey(generateId('pos'));
+      setShowHeldModal(false);
+      setWorkspaceTab('new_order');
+
+      if (openPaymentImmediately) {
+        if (ho.orderType === 'delivery' && !(ho.deliveryAddress || '').trim()) {
+          setShowCustomerDetails(true);
+          setMobileTicketOpen(true);
+          addToast(
+            'warning',
+            `Loaded #${ho.orderNumber}. Enter a delivery address before completing payment.`
+          );
+        } else {
+          const expectedTotal = roundMoney(ho.total);
+          setSplitPayments([]);
+          setActivePayMethod('cash');
+          setActivePayAmount(expectedTotal.toFixed(2));
+          setCashReceivedInput(expectedTotal.toFixed(2));
+          setPaymentRefInput('');
+          setShowPaymentModal(true);
+          addToast(
+            'info',
+            `Ready to complete held order #${ho.orderNumber} (${formatAUD(expectedTotal)}).`
+          );
+        }
+      } else {
+        setMobileTicketOpen(true);
+        addToast('info', `Resumed held order #${ho.orderNumber} into cart.`);
+      }
+    } catch (err) {
+      addToast(
+        'error',
+        formatUserFriendlyError(err, 'Unable to resume held order.')
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const requestResumeOrder = (ho: Order, openPaymentImmediately = false) => {
+    if (cart.length > 0 && resumedOrderId !== ho.id) {
+      setPendingResumeOrder({ order: ho, openPaymentImmediately });
+      return;
+    }
+    void applyResumeOrderToCart(ho, openPaymentImmediately);
+  };
+
+  const triggerAutoPrintIfEnabled = async (
+    orderObj: Order,
+    kind: 'kot' | 'receipt',
+    itemsOverride?: OrderItem[]
+  ) => {
+    const cfg = privateSettings.printerConfig;
+    if (!cfg || cfg.manualPrintMode) return;
+    if (kind === 'kot' && !cfg.autoPrintKitchenTicket) return;
+    if (kind === 'receipt' && !cfg.autoPrintCustomerReceipt) return;
+    const dedupeKey = `${orderObj.id}_${kind}`;
+    if (!shouldAutoPrint(dedupeKey)) return;
+    markAutoPrinted(dedupeKey);
+    const format = kind === 'kot' ? 'kot' : (cfg.defaultPaperSize || '80mm');
+    const html = buildOrderPrintHtml({
+      order: orderObj,
+      settings: mergedPrintSettings,
+      format,
+      staffName: userAccount?.displayName,
+      itemsOverride,
+    });
+    await printDocumentHtml({
+      htmlBody: html,
+      paperSize: format,
+      title: kind === 'kot' ? `KOT #${orderObj.orderNumber}` : `Receipt #${orderObj.orderNumber}`,
+      marginMm: cfg.printableMarginMm ?? 3,
+      copies: kind === 'kot' ? cfg.kitchenTicketCopies || 1 : cfg.receiptCopies || 1,
+      localBridgeUrl: cfg.localBridgeUrl,
+    });
+  };
+
+  // Send ONLY newly added items to kitchen for an occupied table session
+  const handleSendNewItemsToKitchen = async () => {
+    if (!selectedTableSummary || !userAccount || cart.length === 0 || submitting) return;
+    setSubmitting(true);
+    try {
+      const sentItems = [...cart];
+      const res = await addItemsToTableSessionAtomic({
+        environment,
+        table: selectedTableSummary.table,
+        existingSession: selectedTableSummary.activeSession,
+        existingActiveOrders: selectedTableSummary.activeOrders,
+        newItems: sentItems,
+        discountAmount: manualDiscount,
+        couponCode: appliedCouponCode || undefined,
+        gstRegistered: publicSettings.gstRegistered,
+        notes: orderNotes || undefined,
+        customerName: customerName || undefined,
+        customerPhone: customerPhone || undefined,
+        customerEmail: customerEmail || undefined,
+        actor: userAccount,
+        idempotencyKey,
+      });
+      addToast(
+        'success',
+        `Sent ${sentItems.length} new item(s) (#${res.orderNumber}) to Kitchen for Table ${selectedTableSummary.table.tableNumber}.`
+      );
+      void triggerAutoPrintIfEnabled(
+        {
+          id: res.orderId,
+          orderNumber: res.orderNumber,
+          environment,
+          source: 'pos',
+          orderType: 'dine_in',
+          status: 'new',
+          paymentStatus: 'unpaid',
+          tableId: selectedTableSummary.table.id,
+          tableNumber: selectedTableSummary.table.tableNumber,
+          customerName: customerName || undefined,
+          deliveryFee: 0,
+          items: sentItems,
+          subtotal: totals.subtotal,
+          discountAmount: totals.discountAmount,
+          gstAmount: totals.gstAmount,
+          total: totals.total,
+          paidAmount: 0,
+          refundedAmount: 0,
+          notes: orderNotes || undefined,
+          idempotencyKey,
+        },
+        'kot',
+        sentItems
+      );
+      await resetCart({ discardResumedFromFirestore: false });
+    } catch (err) {
+      addToast('error', formatUserFriendlyError(err, 'Failed to send additional items.'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handlePrintConsolidatedTableBill = (summary: TableLiveSummary) => {
+    setReceiptTableModal({
+      summary,
+      draftNewItems: cart,
+      draftNewSubtotal: totals.subtotal,
+    });
+  };
+
+  const handleDownloadConsolidatedTableBillPdf = async (summary: TableLiveSummary) => {
+    try {
+      const { doc: pdfDoc, filename } = await generateTableBillPdf({
+        summary,
+        settings: mergedPrintSettings,
+        format: (privateSettings.printerConfig?.defaultPaperSize === '58mm'
+          ? '58mm'
+          : privateSettings.printerConfig?.defaultPaperSize === 'a4'
+          ? 'a4'
+          : '80mm'),
+        draftNewItems: cart,
+        draftNewSubtotal: totals.subtotal,
+        environment,
+        staffName: userAccount?.displayName,
+      });
+      const outcome = downloadPdfDocument(pdfDoc, filename);
+      if (outcome.ok) {
+        addToast('success', `Downloaded ${filename}`);
+      } else {
+        addToast('warning', outcome.message);
+      }
+    } catch (err) {
+      addToast('error', formatUserFriendlyError(err, 'Failed to generate table bill PDF.'));
+    }
+  };
+
+  const handleMarkTableCleaned = async (table: DiningTable) => {
+    if (!userAccount) return;
+    try {
+      await markTableCleanedAtomic({ table, actor: userAccount, environment });
+      addToast('success', `Table ${table.tableNumber} marked as cleaned and available.`);
+    } catch (err) {
+      addToast('error', formatUserFriendlyError(err, 'Could not update table status.'));
+    }
+  };
+
+  const handleProceedTablePayment = async (splitMode = false) => {
+    if (!selectedTableSummary || !userAccount) return;
+    // If cashier has unsent new items in cart, submit them to the table session first so they are included in the bill!
+    if (cart.length > 0) {
+      await handleSendNewItemsToKitchen();
+      return;
+    }
+    setTablePaymentModal({ summary: selectedTableSummary, split: splitMode });
   };
 
   const handleHoldOrder = async () => {
@@ -482,40 +1081,58 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
     setSubmitting(true);
     try {
       const table = tables.find((t) => t.id === selectedTableId);
-      const res = await createOrderAtomic({
-        environment,
-        source: 'pos',
-        orderType,
-        items: cart,
-        discountAmount: manualDiscount,
-        couponCode: appliedCouponCode || undefined,
-        deliveryFee: orderType === 'delivery' ? deliveryFee : 0,
-        deliveryAddress: orderType === 'delivery' ? deliveryAddress : undefined,
-        deliveryDistanceKm: orderType === 'delivery' && manualDistanceKm ? Number(manualDistanceKm) : undefined,
-        gstRegistered: publicSettings.gstRegistered,
-        tableId: orderType === 'dine_in' ? table?.id : undefined,
-        tableNumber: orderType === 'dine_in' ? table?.tableNumber : undefined,
-        customerName: customerName || undefined,
-        customerPhone: customerPhone || undefined,
-        customerEmail: customerEmail || undefined,
-        notes: orderNotes || undefined,
-        held: true,
-        idempotencyKey,
-        actor: userAccount,
-      });
-      addToast('info', `Order #${res.orderNumber} placed on hold.`);
-      resetCart();
+      if (resumedOrderId && resumedOrderNumber) {
+        await updateHeldOrderDraftAtomic({
+          orderId: resumedOrderId,
+          orderNumber: resumedOrderNumber,
+          environment,
+          orderType,
+          items: cart,
+          discountAmount: manualDiscount,
+          couponCode: appliedCouponCode || undefined,
+          deliveryFee: orderType === 'delivery' ? deliveryFee : 0,
+          deliveryAddress: orderType === 'delivery' ? deliveryAddress : undefined,
+          deliveryDistanceKm:
+            orderType === 'delivery' && manualDistanceKm ? Number(manualDistanceKm) : undefined,
+          gstRegistered: publicSettings.gstRegistered,
+          tableId: orderType === 'dine_in' ? table?.id : undefined,
+          tableNumber: orderType === 'dine_in' ? table?.tableNumber : undefined,
+          customerName: customerName || undefined,
+          customerPhone: customerPhone || undefined,
+          customerEmail: customerEmail || undefined,
+          notes: orderNotes || undefined,
+          actor: userAccount,
+        });
+        addToast('info', `Updated held order #${resumedOrderNumber} in Held Orders.`);
+      } else {
+        const res = await createOrderAtomic({
+          environment,
+          source: 'pos',
+          orderType,
+          items: cart,
+          discountAmount: manualDiscount,
+          couponCode: appliedCouponCode || undefined,
+          deliveryFee: orderType === 'delivery' ? deliveryFee : 0,
+          deliveryAddress: orderType === 'delivery' ? deliveryAddress : undefined,
+          deliveryDistanceKm:
+            orderType === 'delivery' && manualDistanceKm ? Number(manualDistanceKm) : undefined,
+          gstRegistered: publicSettings.gstRegistered,
+          tableId: orderType === 'dine_in' ? table?.id : undefined,
+          tableNumber: orderType === 'dine_in' ? table?.tableNumber : undefined,
+          customerName: customerName || undefined,
+          customerPhone: customerPhone || undefined,
+          customerEmail: customerEmail || undefined,
+          notes: orderNotes || undefined,
+          held: true,
+          idempotencyKey,
+          actor: userAccount,
+        });
+        addToast('info', `Order #${res.orderNumber} placed on hold.`);
+      }
+      await resetCart({ discardResumedFromFirestore: false });
       setMobileTicketOpen(false);
     } catch (err) {
-      let msg = 'Failed to hold order.';
-      if (err instanceof Error) {
-        try {
-          msg = JSON.parse(err.message)?.error || err.message;
-        } catch {
-          msg = err.message;
-        }
-      }
-      addToast('error', msg);
+      addToast('error', formatUserFriendlyError(err, 'Failed to place order on hold.'));
     } finally {
       setSubmitting(false);
     }
@@ -527,6 +1144,7 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
       return;
     }
     if (orderType === 'delivery' && !deliveryAddress.trim()) {
+      setShowCustomerDetails(true);
       addToast('warning', 'Enter a delivery address before checkout.');
       return;
     }
@@ -570,27 +1188,53 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
     setSubmitting(true);
     try {
       const table = tables.find((t) => t.id === selectedTableId);
-      const { orderId, orderNumber, total } = await createOrderAtomic({
-        environment,
-        source: 'pos',
-        orderType,
-        items: cart,
-        discountAmount: manualDiscount,
-        couponCode: appliedCouponCode || undefined,
-        deliveryFee: orderType === 'delivery' ? deliveryFee : 0,
-        deliveryAddress: orderType === 'delivery' ? deliveryAddress : undefined,
-        deliveryDistanceKm: orderType === 'delivery' && manualDistanceKm ? Number(manualDistanceKm) : undefined,
-        gstRegistered: publicSettings.gstRegistered,
-        tableId: orderType === 'dine_in' ? table?.id : undefined,
-        tableNumber: orderType === 'dine_in' ? table?.tableNumber : undefined,
-        customerName: customerName || undefined,
-        customerPhone: customerPhone || undefined,
-        customerEmail: customerEmail || undefined,
-        notes: orderNotes || undefined,
-        held: false,
-        idempotencyKey,
-        actor: userAccount,
-      });
+      const created =
+        resumedOrderId && resumedOrderNumber
+          ? await submitResumedOrderAtomic({
+              orderId: resumedOrderId,
+              orderNumber: resumedOrderNumber,
+              environment,
+              orderType,
+              items: cart,
+              discountAmount: manualDiscount,
+              couponCode: appliedCouponCode || undefined,
+              deliveryFee: orderType === 'delivery' ? deliveryFee : 0,
+              deliveryAddress: orderType === 'delivery' ? deliveryAddress : undefined,
+              deliveryDistanceKm:
+                orderType === 'delivery' && manualDistanceKm ? Number(manualDistanceKm) : undefined,
+              gstRegistered: publicSettings.gstRegistered,
+              tableId: orderType === 'dine_in' ? table?.id : undefined,
+              tableNumber: orderType === 'dine_in' ? table?.tableNumber : undefined,
+              customerName: customerName || undefined,
+              customerPhone: customerPhone || undefined,
+              customerEmail: customerEmail || undefined,
+              notes: orderNotes || undefined,
+              actor: userAccount,
+            })
+          : await createOrderAtomic({
+              environment,
+              source: 'pos',
+              orderType,
+              items: cart,
+              discountAmount: manualDiscount,
+              couponCode: appliedCouponCode || undefined,
+              deliveryFee: orderType === 'delivery' ? deliveryFee : 0,
+              deliveryAddress: orderType === 'delivery' ? deliveryAddress : undefined,
+              deliveryDistanceKm:
+                orderType === 'delivery' && manualDistanceKm ? Number(manualDistanceKm) : undefined,
+              gstRegistered: publicSettings.gstRegistered,
+              tableId: orderType === 'dine_in' ? table?.id : undefined,
+              tableNumber: orderType === 'dine_in' ? table?.tableNumber : undefined,
+              customerName: customerName || undefined,
+              customerPhone: customerPhone || undefined,
+              customerEmail: customerEmail || undefined,
+              notes: orderNotes || undefined,
+              held: false,
+              idempotencyKey,
+              actor: userAccount,
+            });
+
+      const { orderId, orderNumber, total } = created;
 
       const tendersToProcess: SplitPaymentRow[] = payLater
         ? []
@@ -624,7 +1268,8 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
         customerPhone: customerPhone || undefined,
         customerEmail: customerEmail || undefined,
         deliveryAddress: orderType === 'delivery' ? deliveryAddress : undefined,
-        deliveryDistanceKm: orderType === 'delivery' && manualDistanceKm ? Number(manualDistanceKm) : undefined,
+        deliveryDistanceKm:
+          orderType === 'delivery' && manualDistanceKm ? Number(manualDistanceKm) : undefined,
         deliveryFee: totals.deliveryFee,
         items: cart,
         subtotal: totals.subtotal,
@@ -666,18 +1311,14 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
       setShowPaymentModal(false);
       setMobileTicketOpen(false);
       setReceiptOrder(finalOrderForReceipt);
-      addToast('success', `Order #${orderNumber} sent to Kitchen Display!`);
-      resetCart();
-    } catch (err) {
-      let msg = 'Checkout failed.';
-      if (err instanceof Error) {
-        try {
-          msg = JSON.parse(err.message)?.error || err.message;
-        } catch {
-          msg = err.message;
-        }
+      addToast('success', `Order #${orderNumber} confirmed and sent to Kitchen Display!`);
+      void triggerAutoPrintIfEnabled(finalOrderForReceipt, 'kot');
+      if (!payLater) {
+        void triggerAutoPrintIfEnabled(finalOrderForReceipt, 'receipt');
       }
-      addToast('error', msg);
+      await resetCart({ discardResumedFromFirestore: false });
+    } catch (err) {
+      addToast('error', formatUserFriendlyError(err, 'Checkout failed. Please try again.'));
     } finally {
       setSubmitting(false);
     }
@@ -709,6 +1350,24 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
     [cart]
   );
 
+  const existingTableItemsCount = useMemo(() => {
+    if (!selectedTableSummary) return 0;
+    return selectedTableSummary.activeOrders.reduce(
+      (sum, o) => sum + o.items.reduce((s, i) => s + i.quantity, 0),
+      0
+    );
+  }, [selectedTableSummary]);
+
+  const combinedBillTotal = useMemo(() => {
+    if (!isOccupiedTableMode || !selectedTableSummary) return totals.total;
+    return roundMoney(selectedTableSummary.totalBill + totals.total);
+  }, [isOccupiedTableMode, selectedTableSummary, totals.total]);
+
+  const combinedOutstanding = useMemo(() => {
+    if (!isOccupiedTableMode || !selectedTableSummary) return totals.total;
+    return roundMoney(selectedTableSummary.outstandingBalance + totals.total);
+  }, [isOccupiedTableMode, selectedTableSummary, totals.total]);
+
   const customPreviewTotal = useMemo(() => {
     if (!customizingProduct) return 0;
     const base = customizingProduct.channelPrices?.pos ?? customizingProduct.price;
@@ -717,7 +1376,106 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
   }, [customizingProduct, customAddons, customQty]);
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 lg:gap-4">
+    <div className="flex-1 min-h-0 flex flex-col gap-3">
+      {/* ====================================================================
+          TOP POS WORKSPACE NAVIGATION TABS (5 Operational Modules)
+         ==================================================================== */}
+      <div className="shrink-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar ios-scroll rounded-2xl bg-[#0D1729] p-1.5 shadow-xs border border-slate-800">
+        {([
+          { id: 'new_order', label: 'New Order', count: null as number | null, urgent: false },
+          { id: 'live_orders', label: 'Live Orders', count: liveActiveOrdersCount, urgent: false },
+          {
+            id: 'unassigned_dine_in',
+            label: 'Unassigned Dine-in',
+            count: unassignedDineInCount,
+            urgent: unassignedDineInCount > 0,
+          },
+          { id: 'active_tables', label: 'Active Tables', count: occupiedTablesCount, urgent: false },
+          {
+            id: 'held_orders',
+            label: 'Held Orders',
+            count: heldOrders.length > 0 ? heldOrders.length : null,
+            urgent: false,
+          },
+        ] as const).map((tab) => {
+          const active = workspaceTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setWorkspaceTab(tab.id)}
+              className={`min-h-[42px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-extrabold inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition ${
+                active
+                  ? 'bg-[#FFC107] text-[#0D1729] shadow-xs'
+                  : tab.urgent
+                  ? 'bg-red-600/20 text-red-200 border border-red-400/50 hover:bg-red-600/30'
+                  : 'text-slate-200 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <span>{tab.label}</span>
+              {tab.count !== null && (
+                <span
+                  className={`min-w-[22px] h-5 px-1.5 rounded-full font-mono text-[11px] font-black inline-flex items-center justify-center tabular-nums ${
+                    tab.urgent
+                      ? 'bg-red-500 text-white animate-pulse'
+                      : active
+                      ? 'bg-[#0D1729] text-[#FFC107]'
+                      : 'bg-white/15 text-white'
+                  }`}
+                >
+                  {tab.count}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* NON-NEW-ORDER WORKSPACE TABS */}
+      {workspaceTab === 'live_orders' && (
+        <POSLiveOrdersTab
+          orders={orders}
+          tables={tables}
+          onAssignTable={(o) => setAssigningOrder(o)}
+          onOpenTableInPos={(tId) => switchTableSafely(tId, true)}
+          onPrintReceipt={(o) => setReceiptOrder(o)}
+        />
+      )}
+
+      {workspaceTab === 'unassigned_dine_in' && (
+        <POSUnassignedDineInTab
+          unassignedOrders={unassignedDineInOrders}
+          onAssignTable={(o) => setAssigningOrder(o)}
+          onPrintReceipt={(o) => setReceiptOrder(o)}
+        />
+      )}
+
+      {workspaceTab === 'active_tables' && (
+        <POSActiveTablesTab
+          summaries={sortedTableSummaries}
+          onOpenTableInPos={(tId) => switchTableSafely(tId, true)}
+          onCollectPayment={(s) => setTablePaymentModal({ summary: s, split: false })}
+          onTransferTable={(s) => setTransferModalSummary(s)}
+          onCloseTable={(s) => setCloseModalSummary(s)}
+          onMarkCleaned={handleMarkTableCleaned}
+        />
+      )}
+
+      {workspaceTab === 'held_orders' && (
+        <HeldOrdersManager
+          variant="panel"
+          heldOrders={heldOrders}
+          kitchenTickets={kitchenTickets}
+          onResume={(ho) => requestResumeOrder(ho, false)}
+          onCompleteDirect={(ho) => requestResumeOrder(ho, true)}
+          onDeleteOne={handleDeleteHeldOrder}
+          onDeleteMany={handleDeleteManyHeldOrders}
+        />
+      )}
+
+      {/* NEW ORDER / ACTIVE TABLE SPLIT SCREEN */}
+      {workspaceTab === 'new_order' && (
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 lg:gap-4">
       {/* ====================================================================
           CENTRE SECTION: Search, Held Orders, Category Nav & Scrollable Grid
          ==================================================================== */}
@@ -751,6 +1509,7 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
             <div className="relative flex-1 min-w-[180px]">
               <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
+                ref={searchInputRef}
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -770,7 +1529,7 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
               )}
             </div>
 
-            {/* Held Orders Button */}
+            {/* Held Orders Button (badge hidden when count === 0) */}
             <button
               type="button"
               onClick={() => setShowHeldModal(true)}
@@ -778,15 +1537,11 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
             >
               <PlayCircle className="h-4 w-4 text-[#0D1729]" />
               <span>Held</span>
-              <span
-                className={`min-w-[22px] h-5 px-1.5 rounded-md font-mono text-xs font-extrabold inline-flex items-center justify-center tabular-nums ${
-                  heldOrders.length > 0
-                    ? 'bg-[#FFC107] text-[#0D1729]'
-                    : 'bg-slate-100 text-slate-600'
-                }`}
-              >
-                {heldOrders.length}
-              </span>
+              {heldOrders.length > 0 && (
+                <span className="min-w-[22px] h-5 px-1.5 rounded-md font-mono text-xs font-extrabold inline-flex items-center justify-center tabular-nums bg-[#FFC107] text-[#0D1729]">
+                  {heldOrders.length}
+                </span>
+              )}
             </button>
 
             {/* Full-Screen POS Toggle */}
@@ -1105,19 +1860,25 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
         >
           <span className="flex items-center gap-3 min-w-0">
             <span className="h-8 min-w-[32px] px-2 rounded-xl bg-[#FFC107] text-[#0D1729] font-mono text-sm font-black flex items-center justify-center tabular-nums">
-              {totalTicketItems}
+              {isOccupiedTableMode ? existingTableItemsCount + totalTicketItems : totalTicketItems}
             </span>
             <span className="text-left min-w-0">
               <span className="block font-display text-sm font-bold truncate">
-                {totalTicketItems === 0 ? 'Current Order' : 'View Order & Proceed to Payment'}
+                {isOccupiedTableMode && selectedTableSummary
+                  ? `Table ${selectedTableSummary.table.tableNumber} Active Bill`
+                  : totalTicketItems === 0
+                  ? 'Current Order'
+                  : 'View Order & Proceed to Payment'}
               </span>
               <span className="block text-[11px] text-slate-300 truncate">
-                {displayOrderNumber} · {orderType === 'dine_in' ? 'Dine-In' : orderType === 'delivery' ? 'Delivery' : 'Pickup'}
+                {isOccupiedTableMode && selectedTableSummary
+                  ? `${selectedTableSummary.activeOrders.length} active order(s) · Due ${formatAUD(combinedOutstanding)}`
+                  : `${displayOrderNumber} · ${orderType === 'dine_in' ? 'Dine-In' : orderType === 'delivery' ? 'Delivery' : 'Pickup'}`}
               </span>
             </span>
           </span>
           <span className="font-mono text-base font-extrabold text-[#FFC107] tabular-nums shrink-0">
-            {formatAUD(totals.total)}
+            {formatAUD(combinedBillTotal)}
           </span>
         </button>
       </div>
@@ -1132,37 +1893,120 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
           mobileTicketOpen
             ? 'fixed inset-0 z-50 flex flex-col bg-white h-[100dvh] pt-safe pb-safe'
             : 'hidden'
-        } lg:static lg:z-auto lg:flex lg:w-[335px] xl:w-[385px] 2xl:w-[410px] lg:h-full lg:min-h-0 shrink-0 flex-col lg:rounded-2xl lg:border lg:border-slate-200/90 bg-white lg:shadow-xs overflow-hidden`}
+        } lg:static lg:z-auto lg:flex lg:w-[430px] xl:w-[460px] 2xl:w-[475px] lg:h-full lg:min-h-0 shrink-0 flex-col lg:rounded-2xl lg:border lg:border-slate-200/90 bg-white lg:shadow-xs overflow-hidden`}
       >
-        {/* Order Header & Order Type Tabs */}
-        <div className="p-3.5 border-b border-slate-200 bg-[#0D1729] text-white space-y-3 shrink-0">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <div className="h-8 w-8 rounded-lg bg-[#FFC107] text-[#0D1729] flex items-center justify-center shrink-0">
-                <ShoppingCart className="h-4 w-4 stroke-[2.5]" />
+        {/* COMPACT COMBINED HEADER: Order / Table Session + Order Type Tabs */}
+        <div className="px-3.5 py-2.5 border-b border-slate-200 bg-[#0D1729] text-white space-y-2 shrink-0">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <div className="h-8 w-8 mt-0.5 rounded-lg bg-[#FFC107] text-[#0D1729] flex items-center justify-center shrink-0">
+                {isOccupiedTableMode ? (
+                  <Utensils className="h-4 w-4 stroke-[2.5]" />
+                ) : (
+                  <ShoppingCart className="h-4 w-4 stroke-[2.5]" />
+                )}
               </div>
-              <div className="min-w-0">
-                <h2 className="font-display text-sm sm:text-base font-bold leading-tight truncate">
-                  Current Order ({totalTicketItems})
-                </h2>
-                <p className="font-mono text-[11px] text-[#FFC107] truncate">
-                  {displayOrderNumber}
-                </p>
+              <div className="min-w-0 flex-1">
+                {isOccupiedTableMode && selectedTableSummary ? (
+                  <>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <h2 className="font-display text-sm sm:text-base font-extrabold leading-tight">
+                        Table {selectedTableSummary.table.tableNumber}
+                        {selectedTableSummary.mergedTables.length > 0
+                          ? ` + ${selectedTableSummary.mergedTables.map((m) => m.tableNumber).join(', ')}`
+                          : ''}
+                      </h2>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-extrabold uppercase ${
+                          TABLE_STATUS_META[selectedTableSummary.effectiveStatus].badgeClass
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            TABLE_STATUS_META[selectedTableSummary.effectiveStatus].dotClass
+                          }`}
+                        />
+                        {TABLE_STATUS_META[selectedTableSummary.effectiveStatus].label}
+                      </span>
+                      {combinedOutstanding <= 0.01 && selectedTableSummary.totalBill > 0 ? (
+                        <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500 px-2 py-0.5 text-[10px] font-extrabold text-white">
+                          <CheckCircle2 className="h-3 w-3" /> Paid
+                        </span>
+                      ) : selectedTableSummary.paidAmount > 0 ? (
+                        <span className="rounded-full bg-amber-400/20 border border-amber-300/40 px-2 py-0.5 text-[10px] font-extrabold text-[#FFC107]">
+                          Partial
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-red-500/20 border border-red-400/40 px-2 py-0.5 text-[10px] font-extrabold text-red-200">
+                          Unpaid
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-300">
+                      <span className="inline-flex items-center gap-1">
+                        <Users className="h-3 w-3 text-[#FFC107]" />
+                        {selectedTableSummary.table.capacity} seats
+                      </span>
+                      {selectedTableSummary.openedAtMs && (
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="h-3 w-3 text-[#FFC107]" />
+                          {formatOccupancyDuration(selectedTableSummary.occupancyMinutes)}
+                        </span>
+                      )}
+                      <span className="font-mono text-[#FFC107] truncate">
+                        {selectedTableSummary.activeOrders.map((o) => `#${o.orderNumber}`).join(', ')}
+                      </span>
+                      {selectedTableSummary.sources.map((src) => (
+                        <span
+                          key={src}
+                          className="rounded bg-white/10 px-1.5 py-0.2 text-[10px] font-bold text-slate-200"
+                        >
+                          {formatSourceLabel(src)}
+                        </span>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <h2 className="font-display text-sm sm:text-base font-bold leading-tight truncate">
+                      Current Order ({totalTicketItems})
+                    </h2>
+                    <p className="font-mono text-[11px] text-[#FFC107] truncate">
+                      {displayOrderNumber}
+                      {selectedTableSummary
+                        ? ` · Table ${selectedTableSummary.table.tableNumber} (${TABLE_STATUS_META[selectedTableSummary.effectiveStatus].label})`
+                        : ''}
+                    </p>
+                  </>
+                )}
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setMobileTicketOpen(false)}
-              className="lg:hidden h-10 w-10 rounded-xl bg-white/10 flex items-center justify-center text-white hover:bg-white/20 shrink-0"
-              aria-label="Close order panel"
-            >
-              <X className="h-5 w-5" />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {isOccupiedTableMode && selectedTableSummary && (
+                <button
+                  type="button"
+                  onClick={() => setExpandedTableModal(true)}
+                  className="h-8 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-[#FFC107] text-[11px] font-extrabold inline-flex items-center gap-1 transition"
+                  title="Expand Full Order View"
+                >
+                  <Maximize2 className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Expand</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setMobileTicketOpen(false)}
+                className="lg:hidden h-9 w-9 rounded-xl bg-white/10 flex items-center justify-center text-white hover:bg-white/20"
+                aria-label="Close order panel"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
           </div>
 
-          {/* Dine-In / Pickup / Delivery Selector (44px touch targets) */}
-          <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[#162544] p-1">
+          {/* Dine-In / Pickup / Delivery Selector */}
+          <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#162544] p-1">
             {([
               ['dine_in', 'Dine-In', Utensils],
               ['pickup', 'Pickup', ShoppingCart],
@@ -1171,77 +2015,156 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
               <button
                 key={type}
                 type="button"
-                onClick={() => setOrderType(type)}
-                className={`min-h-[44px] flex items-center justify-center gap-1.5 rounded-lg text-xs font-extrabold transition ${
+                onClick={() => handleOrderTypeChange(type)}
+                className={`min-h-[38px] flex items-center justify-center gap-1.5 rounded-lg text-xs font-extrabold transition ${
                   orderType === type
                     ? 'bg-[#FFC107] text-[#0D1729] shadow-xs'
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
-                <Icon className="h-4 w-4 shrink-0" />
+                <Icon className="h-3.5 w-3.5 shrink-0" />
                 <span>{label}</span>
               </button>
             ))}
           </div>
         </div>
 
-        {/* Collapsible Customer / Table / Delivery Details */}
-        <div className="border-b border-slate-200 bg-[#FFF8ED] shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowCustomerDetails((v) => !v)}
-            className="w-full min-h-[40px] px-3.5 py-2 flex items-center justify-between text-xs font-bold text-[#0D1729] hover:bg-[#FFC107]/15 transition-colors"
-          >
-            <span className="flex items-center gap-2 truncate">
-              <User className="h-3.5 w-3.5 text-[#0D1729] shrink-0" />
-              <span className="truncate">
-                {customerName
-                  ? `${customerName}${customerPhone ? ` · ${customerPhone}` : ''}`
-                  : orderType === 'delivery'
-                  ? 'Customer & Delivery Address'
-                  : orderType === 'dine_in'
-                  ? 'Table & Customer Details'
-                  : 'Customer Details (Optional)'}
+        {/* Resumed Held Order Banner (direct Complete / Re-Hold / Remove from Hold) */}
+        {resumedOrderId && resumedOrderNumber && !isOccupiedTableMode && (
+          <div className="shrink-0 bg-amber-50 border-b border-amber-300 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="min-w-0">
+              <span className="font-mono font-black text-[#0D1729]">
+                Resumed Draft #{resumedOrderNumber}
               </span>
-            </span>
-            {showCustomerDetails ? (
-              <ChevronUp className="h-4 w-4 shrink-0 text-slate-500" />
-            ) : (
-              <ChevronDown className="h-4 w-4 shrink-0 text-slate-500" />
-            )}
-          </button>
+              <span className="block text-[11px] text-amber-900">
+                Complete checkout, re-hold changes, or remove draft permanently.
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={submitting || cart.length === 0}
+                onClick={openPaymentFlow}
+                className="rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1.5 text-[11px] font-extrabold disabled:opacity-40"
+              >
+                Complete &amp; Pay
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setConfirmDiscardResumed(true)}
+                className="rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-700 px-2.5 py-1.5 text-[11px] font-extrabold disabled:opacity-40"
+              >
+                Remove from Hold
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Compact Table Switcher + Collapsible Customer / Delivery Details */}
+        <div className="border-b border-slate-200 bg-[#FFF8ED] shrink-0">
+          {orderType === 'dine_in' && (
+            <div className="px-3.5 pt-2 pb-1.5 flex items-center gap-2">
+              <select
+                value={selectedTableId}
+                onChange={(e) => switchTableSafely(e.target.value, true)}
+                aria-label="Select dining table"
+                className="flex-1 min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-[#0D1729]"
+              >
+                <option value="">Select Table (Walk-in / Optional)</option>
+                {sortedTableSummaries.map((s) => {
+                  const stLabel = TABLE_STATUS_META[s.effectiveStatus].label;
+                  const draftCount = (draftCartsByKey[`table:${s.table.id}`] ?? []).length;
+                  return (
+                    <option
+                      key={s.table.id}
+                      value={s.table.id}
+                      disabled={s.effectiveStatus === 'disabled'}
+                    >
+                      Table {s.table.tableNumber} ({s.table.capacity} seats · {stLabel}
+                      {s.activeOrders.length > 0
+                        ? ` · ${s.activeOrders.length} order · ${formatAUD(s.totalBill)}`
+                        : ''}
+                      {draftCount > 0 ? ` · ${draftCount} draft` : ''})
+                    </option>
+                  );
+                })}
+              </select>
+              {selectedTableSummary?.effectiveStatus === 'requires_cleaning' && (
+                <button
+                  type="button"
+                  onClick={() => handleMarkTableCleaned(selectedTableSummary.table)}
+                  className="min-h-[38px] rounded-lg bg-purple-600 hover:bg-purple-700 text-white px-2.5 text-[11px] font-extrabold inline-flex items-center gap-1 shrink-0"
+                  title="Mark Table as Cleaned"
+                >
+                  <Sparkles className="h-3.5 w-3.5" /> Clean
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowCustomerDetails((v) => !v)}
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-2.5 text-[11px] font-bold text-[#0D1729] inline-flex items-center gap-1 shrink-0"
+                title="Toggle customer details"
+              >
+                <User className="h-3.5 w-3.5" />
+                {showCustomerDetails ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+          )}
+
+          {orderType !== 'dine_in' && (
+            <button
+              type="button"
+              onClick={() => setShowCustomerDetails((v) => !v)}
+              className="w-full min-h-[36px] px-3.5 py-1.5 flex items-center justify-between text-xs font-bold text-[#0D1729] hover:bg-[#FFC107]/15 transition-colors"
+            >
+              <span className="flex items-center gap-2 truncate">
+                <User className="h-3.5 w-3.5 text-[#0D1729] shrink-0" />
+                <span className="truncate">
+                  {customerName
+                    ? `${customerName}${customerPhone ? ` · ${customerPhone}` : ''}`
+                    : orderType === 'delivery'
+                    ? 'Customer & Delivery Address'
+                    : 'Customer Details (Optional)'}
+                </span>
+              </span>
+              {showCustomerDetails ? (
+                <ChevronUp className="h-4 w-4 shrink-0 text-slate-500" />
+              ) : (
+                <ChevronDown className="h-4 w-4 shrink-0 text-slate-500" />
+              )}
+            </button>
+          )}
+
+          {tableLoading && (
+            <div className="mx-3.5 mb-2 flex items-center gap-2 rounded-lg bg-blue-50 border border-blue-200 px-2.5 py-1 text-[11px] font-semibold text-blue-800">
+              <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+              Syncing active orders for Table {selectedTableSummary?.table.tableNumber}...
+            </div>
+          )}
+          {tableSyncError && (
+            <div className="mx-3.5 mb-2 flex items-center gap-2 rounded-lg bg-red-50 border border-red-200 px-2.5 py-1 text-[11px] font-semibold text-red-700">
+              <AlertTriangle className="h-3 w-3 shrink-0" />
+              {tableSyncError}
+            </div>
+          )}
 
           {showCustomerDetails && (
-            <div className="px-3.5 pb-3 space-y-2 text-xs">
-              {orderType === 'dine_in' && (
-                <select
-                  value={selectedTableId}
-                  onChange={(e) => setSelectedTableId(e.target.value)}
-                  className="w-full min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-[#0D1729]"
-                >
-                  <option value="">Select Table (Optional)</option>
-                  {tables.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      Table {t.tableNumber} ({t.capacity} seats · {t.status})
-                    </option>
-                  ))}
-                </select>
-              )}
-
+            <div className="px-3.5 pb-2.5 pt-1 space-y-2 text-xs">
               <div className="grid grid-cols-2 gap-2">
                 <input
                   type="text"
                   value={customerName}
                   onChange={(e) => setCustomerName(e.target.value)}
                   placeholder="Customer name"
-                  className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs outline-none focus:border-[#0D1729]"
+                  className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#0D1729]"
                 />
                 <input
                   type="tel"
                   value={customerPhone}
                   onChange={(e) => setCustomerPhone(e.target.value)}
                   placeholder="Phone number"
-                  className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs outline-none focus:border-[#0D1729]"
+                  className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#0D1729]"
                 />
               </div>
 
@@ -1252,7 +2175,7 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
                     value={deliveryAddress}
                     onChange={(e) => setDeliveryAddress(e.target.value)}
                     placeholder="Delivery street address, suburb, QLD"
-                    className="w-full min-h-[38px] rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs outline-none focus:border-[#0D1729]"
+                    className="w-full min-h-[36px] rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs outline-none focus:border-[#0D1729]"
                   />
                   <div className="flex items-center gap-2">
                     <input
@@ -1262,12 +2185,12 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
                       value={manualDistanceKm}
                       onChange={(e) => setManualDistanceKm(e.target.value)}
                       placeholder="Driving km (optional)"
-                      className="flex-1 min-h-[38px] rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs tabular-nums"
+                      className="flex-1 min-h-[36px] rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs tabular-nums"
                     />
                     <button
                       type="button"
                       onClick={calculatePosDelivery}
-                      className="min-h-[38px] rounded-lg bg-[#0D1729] px-3 py-1.5 text-xs font-bold text-[#FFC107] hover:bg-[#162544] whitespace-nowrap"
+                      className="min-h-[36px] rounded-lg bg-[#0D1729] px-3 py-1.5 text-xs font-bold text-[#FFC107] hover:bg-[#162544] whitespace-nowrap"
                     >
                       Calc Fee
                     </button>
@@ -1284,126 +2207,272 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
           )}
         </div>
 
-        {/* Scrollable Selected Products List */}
-        <div className="flex-1 min-h-0 overflow-y-auto ios-scroll divide-y divide-slate-100 px-3.5 py-2">
-          {cart.length === 0 ? (
-            <div className="h-full min-h-[160px] flex flex-col items-center justify-center text-center text-slate-400 py-8 px-4">
-              <div className="h-12 w-12 rounded-2xl bg-[#FFF8ED] flex items-center justify-center mb-2.5">
-                <ShoppingCart className="h-6 w-6 text-[#0D1729]/40" />
+        {/* PRIMARY SCROLLABLE AREA: Prominent Existing Ordered Items + New Items */}
+        <div className="flex-1 min-h-[220px] overflow-y-auto ios-scroll px-3.5 py-3 space-y-3 bg-white">
+          {/* SECTION 1: EXISTING ORDERED ITEMS (When Occupied Table is Selected) */}
+          {isOccupiedTableMode && selectedTableSummary && (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-xs font-black uppercase tracking-wider text-[#0D1729]">
+                  <Layers className="h-3.5 w-3.5 text-amber-600" />
+                  Existing Ordered Items ({existingTableItemsCount})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setExpandedTableModal(true)}
+                  className="text-[11px] font-bold text-[#0D1729] hover:text-amber-700 underline underline-offset-2"
+                >
+                  Full View
+                </button>
               </div>
-              <p className="font-display text-sm font-bold text-[#0D1729]">No items added yet</p>
-              <p className="text-xs text-slate-500 mt-1">
-                Tap any menu card on the left for instant ordering.
-              </p>
+
+              <div className="space-y-2.5">
+                {selectedTableSummary.activeOrders.map((existingOrder) => {
+                  const orderDue = getOrderOutstanding(existingOrder);
+                  const orderKBadge = getKitchenStatusBadge(existingOrder.status);
+                  return (
+                    <div
+                      key={existingOrder.id}
+                      className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden shadow-2xs"
+                    >
+                      <div className="px-3 py-1.5 bg-slate-100/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono text-xs font-black text-[#0D1729]">
+                            #{existingOrder.orderNumber}
+                          </span>
+                          <span className="rounded bg-white border border-slate-200 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
+                            {formatSourceLabel(existingOrder.source)}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-extrabold uppercase ${orderKBadge.badgeClass}`}
+                          >
+                            {orderKBadge.label}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
+                              orderDue <= 0.01
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-amber-100 text-amber-900'
+                            }`}
+                          >
+                            {orderDue <= 0.01 ? 'PAID' : `DUE ${formatAUD(orderDue)}`}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="divide-y divide-slate-200/70 bg-white">
+                        {existingOrder.items.map((item) => {
+                          const thumb = productImageMap.get(item.productId);
+                          const itemBadge = item.completed
+                            ? getKitchenStatusBadge('ready')
+                            : orderKBadge;
+                          return (
+                            <div
+                              key={item.lineId}
+                              className="px-3 py-2.5 min-h-[72px] flex items-center gap-2.5"
+                            >
+                              {thumb ? (
+                                <img
+                                  src={thumb}
+                                  alt={item.productName}
+                                  className="h-11 w-11 rounded-lg object-cover border border-slate-200 shrink-0"
+                                />
+                              ) : (
+                                <div className="h-11 w-11 rounded-lg bg-[#FFF8ED] border border-amber-200 flex items-center justify-center font-mono text-xs font-black text-[#0D1729] shrink-0">
+                                  {item.quantity}×
+                                </div>
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-start justify-between gap-2">
+                                  <p className="font-display text-[13px] font-extrabold text-[#0D1729] leading-snug">
+                                    <span className="font-mono text-amber-700 mr-1">
+                                      {item.quantity}×
+                                    </span>
+                                    {item.productName}
+                                  </p>
+                                  <span className="font-mono text-sm font-black text-[#0D1729] shrink-0 tabular-nums">
+                                    {formatAUD(item.lineTotal)}
+                                  </span>
+                                </div>
+                                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                                  <span className="font-mono">{formatAUD(item.unitPrice)} ea</span>
+                                  {item.spiceLevel && item.spiceLevel !== 'none' && (
+                                    <span className="rounded bg-amber-50 border border-amber-200 px-1.5 py-0.2 text-[10px] font-bold uppercase text-amber-900">
+                                      {item.spiceLevel}
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`rounded-full border px-1.5 py-0.2 text-[10px] font-bold ${itemBadge.badgeClass}`}
+                                  >
+                                    {itemBadge.label}
+                                  </span>
+                                </div>
+                                {item.addons?.length > 0 && (
+                                  <p className="text-[11px] text-slate-600 mt-0.5">
+                                    + {item.addons.map((a) => a.name).join(', ')}
+                                  </p>
+                                )}
+                                {item.instructions && (
+                                  <p className="text-[11px] italic text-amber-800 mt-0.5">
+                                    Note: {item.instructions}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
-          ) : (
-            cart.map((item) => (
-              <div key={item.lineId} className="py-2.5 space-y-2">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <p className="font-display text-sm font-bold text-[#0D1729] leading-snug">
-                      {item.productName}
-                    </p>
-                    <p className="text-[11px] text-slate-500 mt-0.5">
-                      {formatAUD(item.unitPrice)} each
-                      {item.spiceLevel && item.spiceLevel !== 'none' ? ` · ${item.spiceLevel} spice` : ''}
-                    </p>
-                    {item.addons.length > 0 && (
-                      <p className="text-[11px] text-slate-600">
-                        + {item.addons.map((a) => a.name).join(', ')}
-                      </p>
-                    )}
-                    {item.instructions && (
-                      <p className="text-[11px] italic text-amber-800">Note: {item.instructions}</p>
-                    )}
-                  </div>
-                  <span className="font-mono text-sm font-extrabold text-[#0D1729] tabular-nums shrink-0">
-                    {formatAUD(item.lineTotal)}
-                  </span>
-                </div>
-
-                {/* Line Item Touchscreen Controls: Qty, Customise, Remove */}
-                <div className="flex items-center justify-between gap-2">
-                  <div className="inline-flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => updateCartQty(item.lineId, -1)}
-                      aria-label={`Decrease ${item.productName}`}
-                      className="h-9 w-9 flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-[#0D1729] hover:bg-slate-200"
-                    >
-                      <Minus className="h-3.5 w-3.5" />
-                    </button>
-                    <span className="w-7 text-center font-mono text-sm font-extrabold text-[#0D1729] tabular-nums">
-                      {item.quantity}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => updateCartQty(item.lineId, 1)}
-                      aria-label={`Increase ${item.productName}`}
-                      className="h-9 w-9 flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-[#0D1729] hover:bg-slate-200"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-
-                  <div className="inline-flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => openEditCartItem(item)}
-                      className="h-9 px-2.5 rounded-lg border border-slate-200 bg-[#FFF8ED] text-[11px] font-bold text-[#0D1729] hover:bg-[#FFC107]/30 inline-flex items-center gap-1"
-                    >
-                      <SlidersHorizontal className="h-3.5 w-3.5" />
-                      Customise
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCart((p) => p.filter((x) => x.lineId !== item.lineId))}
-                      aria-label={`Remove ${item.productName}`}
-                      className="h-9 w-9 rounded-lg border border-slate-200 text-slate-400 hover:border-red-200 hover:bg-red-50 hover:text-red-600 flex items-center justify-center"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ))
           )}
+
+          {/* SECTION 2: NEW ITEMS (Unsent Additional Items OR Fresh Order Cart) */}
+          <div className="space-y-2">
+            {isOccupiedTableMode && (
+              <div className="flex items-center justify-between pt-2 border-t border-dashed border-amber-300">
+                <span className="inline-flex items-center gap-1.5 text-xs font-black uppercase tracking-wider text-amber-800">
+                  <Plus className="h-3.5 w-3.5" />
+                  New Items — Not Yet Sent ({totalTicketItems})
+                </span>
+                {cart.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void resetCart({ discardResumedFromFirestore: false })}
+                    className="text-[11px] font-bold text-red-600 hover:underline"
+                  >
+                    Clear New
+                  </button>
+                )}
+              </div>
+            )}
+
+            {cart.length === 0 ? (
+              isOccupiedTableMode ? (
+                <div className="rounded-xl border border-dashed border-amber-300 bg-amber-50/40 px-3 py-2.5 text-center text-xs text-slate-600">
+                  Tap any menu card on the left to add more dishes to{' '}
+                  <strong>Table {selectedTableSummary?.table.tableNumber}</strong>.
+                </div>
+              ) : (
+                <div className="h-full min-h-[180px] flex flex-col items-center justify-center text-center text-slate-400 py-8 px-4">
+                  <div className="h-12 w-12 rounded-2xl bg-[#FFF8ED] flex items-center justify-center mb-2.5">
+                    <ShoppingCart className="h-6 w-6 text-[#0D1729]/40" />
+                  </div>
+                  <p className="font-display text-sm font-bold text-[#0D1729]">No items added yet</p>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Tap any menu card on the left for instant ordering.
+                  </p>
+                </div>
+              )
+            ) : (
+              <div
+                className={`divide-y divide-slate-100 ${
+                  isOccupiedTableMode
+                    ? 'rounded-xl border-2 border-[#FFC107] bg-amber-50/30 px-3'
+                    : ''
+                }`}
+              >
+                {cart.map((item) => (
+                  <div key={item.lineId} className="py-2.5 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="font-display text-sm font-bold text-[#0D1729] leading-snug">
+                          {item.productName}
+                        </p>
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          {formatAUD(item.unitPrice)} each
+                          {item.spiceLevel && item.spiceLevel !== 'none'
+                            ? ` · ${item.spiceLevel} spice`
+                            : ''}
+                        </p>
+                        {item.addons.length > 0 && (
+                          <p className="text-[11px] text-slate-600">
+                            + {item.addons.map((a) => a.name).join(', ')}
+                          </p>
+                        )}
+                        {item.instructions && (
+                          <p className="text-[11px] italic text-amber-800">
+                            Note: {item.instructions}
+                          </p>
+                        )}
+                      </div>
+                      <span className="font-mono text-sm font-extrabold text-[#0D1729] tabular-nums shrink-0">
+                        {formatAUD(item.lineTotal)}
+                      </span>
+                    </div>
+
+                    {/* Line Item Touchscreen Controls: Qty, Customise, Remove */}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => updateCartQty(item.lineId, -1)}
+                          aria-label={`Decrease ${item.productName}`}
+                          className="h-9 w-9 flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-[#0D1729] hover:bg-slate-200"
+                        >
+                          <Minus className="h-3.5 w-3.5" />
+                        </button>
+                        <span className="w-7 text-center font-mono text-sm font-extrabold text-[#0D1729] tabular-nums">
+                          {item.quantity}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => updateCartQty(item.lineId, 1)}
+                          aria-label={`Increase ${item.productName}`}
+                          className="h-9 w-9 flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-[#0D1729] hover:bg-slate-200"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openEditCartItem(item)}
+                          className="h-9 px-2.5 rounded-lg border border-slate-200 bg-[#FFF8ED] text-[11px] font-bold text-[#0D1729] hover:bg-[#FFC107]/30 inline-flex items-center gap-1"
+                        >
+                          <SlidersHorizontal className="h-3.5 w-3.5" />
+                          Customise
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCart((p) => p.filter((x) => x.lineId !== item.lineId))}
+                          aria-label={`Remove ${item.productName}`}
+                          className="h-9 w-9 rounded-lg border border-slate-200 text-slate-400 hover:border-red-200 hover:bg-red-50 hover:text-red-600 flex items-center justify-center"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
 
-        {/* Totals, Discounts, Notes & Action Buttons */}
-        <div className="border-t border-slate-200 bg-[#FFF8ED] p-3.5 space-y-2.5 shrink-0">
-          {/* Expandable Discount / Coupon / Kitchen Notes Toggle */}
-          <div className="flex items-center justify-between">
-            <button
-              type="button"
-              onClick={() => setShowDiscountRow((v) => !v)}
-              className="text-xs font-bold text-[#0D1729] inline-flex items-center gap-1.5 hover:underline"
-            >
-              <Tag className="h-3.5 w-3.5" />
-              {showDiscountRow ? 'Hide Discount & Notes' : 'Add Discount, Coupon or Notes'}
-              {(totals.discountAmount > 0 || orderNotes) && (
-                <span className="rounded bg-[#FFC107] px-1.5 py-0.5 text-[10px] font-extrabold">
-                  Active
-                </span>
-              )}
-            </button>
-          </div>
-
+        {/* COMPACT STICKY FOOTER: Billing Summary + Streamlined Actions */}
+        <div className="border-t border-slate-200 bg-[#FFF8ED] px-3.5 py-2.5 space-y-2 shrink-0">
+          {/* Expandable Discount / Coupon / Kitchen Notes */}
           {showDiscountRow && (
-            <div className="space-y-2">
-              <div className="grid grid-cols-2 gap-2">
+            <div className="space-y-1.5 pb-1.5 border-b border-amber-200/80">
+              <div className="grid grid-cols-2 gap-1.5">
                 <div className="flex items-center gap-1">
                   <input
                     type="text"
                     value={couponInput}
                     onChange={(e) => setCouponInput(e.target.value)}
                     placeholder="Coupon code"
-                    className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs uppercase"
+                    className="w-full min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs uppercase"
                   />
                   <button
                     type="button"
                     onClick={handleApplyCoupon}
-                    className="h-[38px] w-[38px] shrink-0 rounded-lg border border-slate-300 bg-white flex items-center justify-center hover:bg-slate-100"
+                    className="h-[36px] w-[36px] shrink-0 rounded-lg border border-slate-300 bg-white flex items-center justify-center hover:bg-slate-100"
                     title="Apply Coupon"
                   >
                     <Tag className="h-3.5 w-3.5 text-[#0D1729]" />
@@ -1415,8 +2484,8 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
                   step="0.5"
                   value={manualDiscount || ''}
                   onChange={(e) => setManualDiscount(Math.max(0, parseFloat(e.target.value) || 0))}
-                  placeholder="Discount ($ AUD)"
-                  className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs tabular-nums"
+                  placeholder="Discount ($)"
+                  className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs tabular-nums"
                 />
               </div>
               <input
@@ -1424,76 +2493,312 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
                 value={orderNotes}
                 onChange={(e) => setOrderNotes(e.target.value)}
                 placeholder="Kitchen / order notes..."
-                className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                className="w-full min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs"
               />
             </div>
           )}
 
-          {/* Price Breakdown */}
-          <div className="space-y-1 text-xs">
-            <div className="flex justify-between text-slate-600">
-              <span>Subtotal</span>
-              <span className="font-mono font-semibold tabular-nums">{formatAUD(totals.subtotal)}</span>
+          {/* Compact Billing Summary (hides zero optional rows) */}
+          {isOccupiedTableMode && selectedTableSummary ? (
+            <div className="space-y-1 text-xs">
+              <div className="flex items-center justify-between text-slate-600">
+                <span>
+                  Total Bill
+                  {totals.subtotal > 0 ? ` (incl. +${formatAUD(totals.subtotal)} new)` : ''}
+                </span>
+                <span className="font-mono font-bold text-[#0D1729] tabular-nums">
+                  {formatAUD(combinedBillTotal)}
+                </span>
+              </div>
+              {roundMoney(selectedTableSummary.discountsTotal + totals.discountAmount) > 0 && (
+                <div className="flex justify-between text-emerald-700 font-semibold">
+                  <span>Discounts</span>
+                  <span className="font-mono tabular-nums">
+                    -{formatAUD(roundMoney(selectedTableSummary.discountsTotal + totals.discountAmount))}
+                  </span>
+                </div>
+              )}
+              {selectedTableSummary.paidAmount > 0 && (
+                <div className="flex justify-between text-emerald-700 font-semibold">
+                  <span>Paid</span>
+                  <span className="font-mono tabular-nums">
+                    -{formatAUD(selectedTableSummary.paidAmount)}
+                  </span>
+                </div>
+              )}
+              {selectedTableSummary.refundedAmount > 0 && (
+                <div className="flex justify-between text-slate-600">
+                  <span>Refunded</span>
+                  <span className="font-mono tabular-nums">
+                    {formatAUD(selectedTableSummary.refundedAmount)}
+                  </span>
+                </div>
+              )}
+              <div className="flex items-center justify-between pt-1 border-t border-slate-300">
+                <span className="text-sm font-black text-[#0D1729]">Outstanding</span>
+                {combinedOutstanding <= 0.01 && selectedTableSummary.totalBill > 0 ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 border border-emerald-300 px-2.5 py-0.5 text-xs font-extrabold text-emerald-800">
+                    <CheckCircle2 className="h-3.5 w-3.5" /> Fully Paid
+                  </span>
+                ) : (
+                  <span className="font-mono text-lg font-black text-red-700 tabular-nums">
+                    {formatAUD(combinedOutstanding)}
+                  </span>
+                )}
+              </div>
             </div>
-            {totals.discountAmount > 0 && (
-              <div className="flex justify-between text-emerald-700 font-semibold">
-                <span>Discount{appliedCouponCode ? ` (${appliedCouponCode})` : ''}</span>
-                <span className="font-mono tabular-nums">-{formatAUD(totals.discountAmount)}</span>
+          ) : (
+            <div className="space-y-1 text-xs">
+              <div className="flex items-center justify-between">
+                <button
+                  type="button"
+                  onClick={() => setShowDiscountRow((v) => !v)}
+                  className="text-[11px] font-bold text-[#0D1729] inline-flex items-center gap-1 hover:underline"
+                >
+                  <Tag className="h-3 w-3" />
+                  {showDiscountRow ? 'Hide Discount & Notes' : 'Discount / Coupon / Notes'}
+                  {(totals.discountAmount > 0 || orderNotes) && (
+                    <span className="rounded bg-[#FFC107] px-1 py-0.2 text-[10px] font-extrabold">
+                      Active
+                    </span>
+                  )}
+                </button>
+                <span className="text-slate-600 font-mono">
+                  Sub {formatAUD(totals.subtotal)}
+                </span>
               </div>
-            )}
-            {orderType === 'delivery' && (
-              <div className="flex justify-between text-slate-600">
-                <span>Delivery Charge</span>
-                <span className="font-mono font-semibold tabular-nums">{formatAUD(totals.deliveryFee)}</span>
+              {totals.discountAmount > 0 && (
+                <div className="flex justify-between text-emerald-700 font-semibold">
+                  <span>Discount{appliedCouponCode ? ` (${appliedCouponCode})` : ''}</span>
+                  <span className="font-mono tabular-nums">-{formatAUD(totals.discountAmount)}</span>
+                </div>
+              )}
+              {orderType === 'delivery' && totals.deliveryFee > 0 && (
+                <div className="flex justify-between text-slate-600">
+                  <span>Delivery Charge</span>
+                  <span className="font-mono font-semibold tabular-nums">
+                    {formatAUD(totals.deliveryFee)}
+                  </span>
+                </div>
+              )}
+              <div className="flex justify-between items-baseline text-base font-extrabold text-[#0D1729] pt-1 border-t border-slate-300">
+                <span>
+                  Total{' '}
+                  {publicSettings.gstRegistered && (
+                    <span className="text-[10px] font-normal text-slate-500">
+                      (incl. GST {formatAUD(totals.gstAmount)})
+                    </span>
+                  )}
+                </span>
+                <span className="font-mono tabular-nums">{formatAUD(totals.total)}</span>
               </div>
-            )}
-            {publicSettings.gstRegistered && (
-              <div className="flex justify-between text-slate-500">
-                <span>Applicable GST (10% incl.)</span>
-                <span className="font-mono tabular-nums">{formatAUD(totals.gstAmount)}</span>
-              </div>
-            )}
-            <div className="flex justify-between items-baseline text-base sm:text-lg font-extrabold text-[#0D1729] pt-1.5 border-t border-slate-300">
-              <span>Total (AUD)</span>
-              <span className="font-mono tabular-nums">{formatAUD(totals.total)}</span>
             </div>
-          </div>
+          )}
 
-          {/* Primary Touchscreen Order Actions: Hold, Clear & Proceed to Payment */}
-          <div className="space-y-2 pt-0.5">
-            <div className="grid grid-cols-2 gap-2">
+          {/* Action Buttons — Streamlined Occupied Table Toolbar vs Fresh Order Actions */}
+          {isOccupiedTableMode && selectedTableSummary ? (
+            <div className="space-y-2">
+              {/* Streamlined 3-Button Secondary Row: Add Items, Print Bill, More Actions */}
+              <div className="grid grid-cols-3 gap-1.5 relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileTicketOpen(false);
+                    searchInputRef.current?.focus();
+                  }}
+                  className="min-h-[38px] rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-2 py-1.5 text-xs font-bold text-[#0D1729] inline-flex items-center justify-center gap-1"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add Items</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handlePrintConsolidatedTableBill(selectedTableSummary)}
+                  className="min-h-[38px] rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-2 py-1.5 text-xs font-bold text-[#0D1729] inline-flex items-center justify-center gap-1"
+                >
+                  <Printer className="h-3.5 w-3.5" />
+                  <span>Print Bill</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowMoreTableActions((v) => !v)}
+                  className={`min-h-[38px] rounded-xl border px-2 py-1.5 text-xs font-bold inline-flex items-center justify-center gap-1 transition ${
+                    showMoreTableActions
+                      ? 'border-[#0D1729] bg-[#0D1729] text-[#FFC107]'
+                      : 'border-slate-300 bg-white hover:bg-slate-50 text-[#0D1729]'
+                  }`}
+                >
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                  <span>More</span>
+                </button>
+
+                {/* More Actions Popover */}
+                {showMoreTableActions && (
+                  <div className="absolute right-0 bottom-full mb-2 w-56 rounded-2xl border border-slate-200 bg-white shadow-xl py-1.5 z-30 text-xs">
+                    {[
+                      {
+                        label: 'Expand Complete Order',
+                        icon: Maximize2,
+                        onClick: () => setExpandedTableModal(true),
+                      },
+                      {
+                        label: 'Download Bill PDF',
+                        icon: FileDown,
+                        onClick: () => handleDownloadConsolidatedTableBillPdf(selectedTableSummary),
+                      },
+                      {
+                        label: 'Split Bill',
+                        icon: Split,
+                        disabled: selectedTableSummary.outstandingBalance <= 0.01,
+                        onClick: () => void handleProceedTablePayment(true),
+                      },
+                      {
+                        label: 'Apply Discount / Notes',
+                        icon: Tag,
+                        onClick: () => setShowDiscountRow((v) => !v),
+                      },
+                      {
+                        label: 'Order History',
+                        icon: History,
+                        onClick: () => setHistoryModalSummary(selectedTableSummary),
+                      },
+                      {
+                        label: 'Transfer Table',
+                        icon: ArrowRightLeft,
+                        onClick: () => setTransferModalSummary(selectedTableSummary),
+                      },
+                      {
+                        label: 'Merge Tables',
+                        icon: GitMerge,
+                        onClick: () => setMergeModalSummary(selectedTableSummary),
+                      },
+                      {
+                        label: showCustomerDetails ? 'Hide Guest Details' : 'Guest Details',
+                        icon: User,
+                        onClick: () => setShowCustomerDetails((v) => !v),
+                      },
+                    ].map((item) => {
+                      const Icon = item.icon;
+                      return (
+                        <button
+                          key={item.label}
+                          type="button"
+                          disabled={item.disabled}
+                          onClick={() => {
+                            setShowMoreTableActions(false);
+                            item.onClick();
+                          }}
+                          className="w-full px-3.5 py-2.5 text-left font-bold text-[#0D1729] hover:bg-[#FFF8ED] flex items-center gap-2.5 disabled:opacity-40"
+                        >
+                          <Icon className="h-3.5 w-3.5 text-slate-600 shrink-0" />
+                          <span>{item.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Single Smart Primary CTA + Close Table */}
+              {cart.length > 0 ? (
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={handleSendNewItemsToKitchen}
+                    className="col-span-2 min-h-[46px] flex items-center justify-center gap-1.5 rounded-xl bg-[#0D1729] hover:bg-[#162544] text-[#FFC107] px-3 py-2 text-xs font-extrabold shadow-xs disabled:opacity-40"
+                  >
+                    <Send className="h-4 w-4" />
+                    {submitting ? 'Sending...' : `Send ${totalTicketItems} New Item(s)`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => void resetCart({ discardResumedFromFirestore: false })}
+                    className="min-h-[46px] flex items-center justify-center gap-1 rounded-xl border border-red-200 bg-white text-red-700 hover:bg-red-50 px-2 text-xs font-bold"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Clear
+                  </button>
+                </div>
+              ) : combinedOutstanding > 0.01 ? (
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => void handleProceedTablePayment(false)}
+                    className="col-span-2 min-h-[46px] flex items-center justify-center gap-1.5 rounded-xl bg-[#FFC107] hover:bg-[#F59E0B] text-[#0D1729] px-3 py-2 text-xs sm:text-sm font-extrabold shadow-xs disabled:opacity-40"
+                  >
+                    <Receipt className="h-4 w-4" />
+                    <span>Pay {formatAUD(selectedTableSummary.outstandingBalance)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => setCloseModalSummary(selectedTableSummary)}
+                    className="min-h-[46px] flex items-center justify-center gap-1 rounded-xl bg-purple-600 hover:bg-purple-700 text-white px-2.5 py-2 text-xs font-extrabold shadow-xs disabled:opacity-40"
+                  >
+                    <Lock className="h-3.5 w-3.5" />
+                    <span>Close</span>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => setCloseModalSummary(selectedTableSummary)}
+                  className="w-full min-h-[46px] flex items-center justify-center gap-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white px-4 py-2 text-sm font-extrabold shadow-xs disabled:opacity-40"
+                >
+                  <Lock className="h-4 w-4" />
+                  <span>Close Table (Fully Paid)</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            /* Primary Touchscreen Order Actions for Fresh / Resumed Orders */
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  disabled={cart.length === 0 || submitting}
+                  onClick={handleHoldOrder}
+                  className="min-h-[40px] flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-[#0D1729] hover:bg-slate-100 disabled:opacity-40 transition"
+                >
+                  <PauseCircle className="h-4 w-4" />
+                  {resumedOrderId ? 'Re-Hold Draft' : 'Hold Order'}
+                </button>
+                <button
+                  type="button"
+                  disabled={cart.length === 0 || submitting}
+                  onClick={() => {
+                    if (resumedOrderId) {
+                      setConfirmDiscardResumed(true);
+                    } else {
+                      void resetCart({ discardResumedFromFirestore: false });
+                    }
+                  }}
+                  className="min-h-[40px] flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-red-700 hover:bg-red-50 hover:border-red-200 disabled:opacity-40 transition"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                  {resumedOrderId ? 'Clear & Delete Draft' : 'Clear Order'}
+                </button>
+              </div>
+
               <button
                 type="button"
                 disabled={cart.length === 0 || submitting}
-                onClick={handleHoldOrder}
-                className="min-h-[44px] flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-[#0D1729] hover:bg-slate-100 disabled:opacity-40 transition"
+                onClick={openPaymentFlow}
+                className="w-full min-h-[46px] flex items-center justify-center gap-2 rounded-xl bg-[#FFC107] hover:bg-[#F59E0B] active:bg-[#E0A800] px-4 py-2.5 text-sm font-extrabold text-[#0D1729] shadow-sm disabled:opacity-40 transition"
               >
-                <PauseCircle className="h-4 w-4" />
-                Hold Order
-              </button>
-              <button
-                type="button"
-                disabled={cart.length === 0 || submitting}
-                onClick={resetCart}
-                className="min-h-[44px] flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-50 hover:border-red-200 disabled:opacity-40 transition"
-              >
-                <RotateCcw className="h-4 w-4" />
-                Clear Order
+                <Receipt className="h-4 w-4 stroke-[2.5]" />
+                <span>Proceed to Payment ({formatAUD(totals.total)})</span>
               </button>
             </div>
-
-            <button
-              type="button"
-              disabled={cart.length === 0 || submitting}
-              onClick={openPaymentFlow}
-              className="w-full min-h-[48px] flex items-center justify-center gap-2 rounded-xl bg-[#FFC107] hover:bg-[#F59E0B] active:bg-[#E0A800] px-4 py-3 text-sm sm:text-base font-extrabold text-[#0D1729] shadow-sm disabled:opacity-40 transition"
-            >
-              <Receipt className="h-4 w-4 stroke-[2.5]" />
-              <span>Proceed to Payment ({formatAUD(totals.total)})</span>
-            </button>
-          </div>
+          )}
         </div>
       </aside>
+      </div>
+      )}
 
       {/* ====================================================================
           ITEM CUSTOMISATION MODAL (Add New or Edit Existing Cart Item)
@@ -1836,67 +3141,236 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
       )}
 
       {/* ====================================================================
-          HELD ORDERS RESUME MODAL
+          HELD ORDERS MANAGER MODAL
          ==================================================================== */}
       {showHeldModal && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4">
-          <div className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between bg-[#0D1729] px-5 py-3.5 text-white">
-              <h3 className="font-display text-base font-bold">Held Orders ({heldOrders.length})</h3>
+        <HeldOrdersManager
+          variant="modal"
+          heldOrders={heldOrders}
+          kitchenTickets={kitchenTickets}
+          onClose={() => setShowHeldModal(false)}
+          onResume={(ho) => requestResumeOrder(ho, false)}
+          onCompleteDirect={(ho) => requestResumeOrder(ho, true)}
+          onDeleteOne={handleDeleteHeldOrder}
+          onDeleteMany={handleDeleteManyHeldOrders}
+        />
+      )}
+
+      {/* ====================================================================
+          RESUME CART CONFLICT MODAL
+         ==================================================================== */}
+      {pendingResumeOrder && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-950/75 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="bg-[#0D1729] text-white px-5 py-4 flex items-center justify-between">
+              <h4 className="font-display text-base font-extrabold">
+                Active Cart Has {cart.length} Item(s)
+              </h4>
               <button
                 type="button"
-                onClick={() => setShowHeldModal(false)}
-                className="h-9 w-9 rounded-lg flex items-center justify-center hover:bg-white/10"
-                aria-label="Close held orders"
+                onClick={() => setPendingResumeOrder(null)}
+                className="rounded-lg p-1 hover:bg-white/10"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <div className="p-4 max-h-96 overflow-y-auto divide-y divide-slate-100">
-              {heldOrders.length === 0 ? (
-                <p className="py-8 text-center text-sm text-slate-500">No held orders right now.</p>
-              ) : (
-                heldOrders.map((ho) => (
-                  <div key={ho.id} className="py-3 flex items-center justify-between gap-3">
-                    <div>
-                      <p className="font-mono text-sm font-bold text-[#0D1729]">#{ho.orderNumber}</p>
-                      <p className="text-xs text-slate-500">
-                        {ho.items.length} items · {formatAUD(ho.total)} · {ho.customerName || ho.orderType}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCart(ho.items);
-                        setOrderType(ho.orderType);
-                        setCustomerName(ho.customerName || '');
-                        setCustomerPhone(ho.customerPhone || '');
-                        setOrderNotes(ho.notes || '');
-                        setResumedOrderNumber(ho.orderNumber);
-                        setShowHeldModal(false);
-                        addToast('info', `Loaded held order #${ho.orderNumber} into cart.`);
-                      }}
-                      className="min-h-[44px] rounded-xl bg-[#FFC107] px-4 py-2 text-xs font-extrabold text-[#0D1729] hover:bg-[#F59E0B]"
-                    >
-                      Resume in Cart
-                    </button>
-                  </div>
-                ))
-              )}
+            <div className="p-5 space-y-3 text-xs text-slate-700">
+              <p>
+                You are about to load held order{' '}
+                <strong className="font-mono text-[#0D1729]">
+                  #{pendingResumeOrder.order.orderNumber}
+                </strong>
+                . What would you like to do with the items currently in your cart?
+              </p>
+              <div className="flex flex-col gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={async () => {
+                    const target = pendingResumeOrder;
+                    setPendingResumeOrder(null);
+                    await handleHoldOrder();
+                    await applyResumeOrderToCart(target.order, target.openPaymentImmediately);
+                  }}
+                  className="min-h-[42px] rounded-xl bg-[#FFC107] hover:bg-[#F59E0B] text-[#0D1729] px-4 py-2 font-extrabold"
+                >
+                  Save Current Cart to Hold &amp; Load #{pendingResumeOrder.order.orderNumber}
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={async () => {
+                    const target = pendingResumeOrder;
+                    setPendingResumeOrder(null);
+                    await applyResumeOrderToCart(target.order, target.openPaymentImmediately);
+                  }}
+                  className="min-h-[42px] rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 px-4 py-2 font-extrabold"
+                >
+                  Replace Current Cart
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingResumeOrder(null)}
+                  className="min-h-[40px] rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 px-4 py-2 font-bold"
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           </div>
         </div>
       )}
 
       {/* ====================================================================
-          RECEIPT MODAL
+          REMOVE RESUMED HELD DRAFT CONFIRMATION MODAL
+         ==================================================================== */}
+      {confirmDiscardResumed && resumedOrderNumber && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-950/75 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="bg-red-600 text-white px-5 py-4 flex items-center gap-2">
+              <AlertTriangle className="h-5 w-5 shrink-0" />
+              <h4 className="font-display text-base font-extrabold">
+                Remove Held Order #{resumedOrderNumber}
+              </h4>
+            </div>
+            <div className="p-5 space-y-3 text-sm text-slate-700">
+              <p className="font-bold text-[#0D1729]">
+                Are you sure you want to delete this held order?
+              </p>
+              <p className="text-xs text-slate-500">
+                This permanently removes the unsubmitted draft from Firestore and clears the cart. Confirmed orders, kitchen tickets, and paid transactions are never affected.
+              </p>
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDiscardResumed(false)}
+                  className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setConfirmDiscardResumed(false);
+                    await resetCart({ discardResumedFromFirestore: true });
+                  }}
+                  className="rounded-xl bg-red-600 hover:bg-red-700 text-white px-4 py-2 text-xs font-extrabold"
+                >
+                  Confirm Delete Draft
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          EXPANDED COMPLETE TABLE ORDER VIEW MODAL
+         ==================================================================== */}
+      {expandedTableModal && selectedTableSummary && (
+        <ExpandedTableOrderModal
+          summary={selectedTableSummary}
+          products={products}
+          payments={payments}
+          draftNewItems={cart}
+          draftNewTotal={totals.total}
+          gstRegistered={publicSettings.gstRegistered}
+          onClose={() => setExpandedTableModal(false)}
+          onPrintBill={() => handlePrintConsolidatedTableBill(selectedTableSummary)}
+          onDownloadPdf={() => handleDownloadConsolidatedTableBillPdf(selectedTableSummary)}
+          onProceedPayment={() => void handleProceedTablePayment(false)}
+          onCloseTable={() => setCloseModalSummary(selectedTableSummary)}
+        />
+      )}
+
+      {/* ====================================================================
+          RECEIPT & TABLE BILL MODALS (Centralized Print, PDF, Email, Reprint)
          ==================================================================== */}
       {receiptOrder && (
         <ReceiptModal
           order={receiptOrder}
-          settings={publicSettings}
-          initialMode={publicSettings.receiptConfig?.paperWidth || '80mm'}
+          settings={mergedPrintSettings}
+          environment={environment}
+          staffName={userAccount?.displayName}
+          initialMode={
+            (privateSettings.printerConfig?.defaultPaperSize as '80mm' | '58mm' | 'a4' | 'kot') ||
+            publicSettings.receiptConfig?.paperWidth ||
+            '80mm'
+          }
           onClose={() => setReceiptOrder(null)}
+        />
+      )}
+
+      {receiptTableModal && (
+        <ReceiptModal
+          tableSummary={receiptTableModal.summary}
+          draftNewItems={receiptTableModal.draftNewItems}
+          draftNewSubtotal={receiptTableModal.draftNewSubtotal}
+          settings={mergedPrintSettings}
+          environment={environment}
+          staffName={userAccount?.displayName}
+          initialMode={
+            privateSettings.printerConfig?.defaultPaperSize === '58mm'
+              ? '58mm'
+              : privateSettings.printerConfig?.defaultPaperSize === 'a4'
+              ? 'a4'
+              : '80mm'
+          }
+          onClose={() => setReceiptTableModal(null)}
+        />
+      )}
+
+      {/* ====================================================================
+          ASSIGN TABLE & TABLE SESSION ACTION MODALS
+         ==================================================================== */}
+      {assigningOrder && (
+        <AssignTableModal
+          order={assigningOrder}
+          onClose={() => setAssigningOrder(null)}
+          onAssigned={(tableId) => {
+            switchTableSafely(tableId, true);
+          }}
+        />
+      )}
+
+      {tablePaymentModal && (
+        <TablePaymentModal
+          summary={tablePaymentModal.summary}
+          initialSplitMode={Boolean(tablePaymentModal.split)}
+          onClose={() => setTablePaymentModal(null)}
+        />
+      )}
+
+      {transferModalSummary && (
+        <TransferTableModal
+          sourceSummary={transferModalSummary}
+          onClose={() => setTransferModalSummary(null)}
+          onTransferred={(newTableId) => switchTableSafely(newTableId, true)}
+        />
+      )}
+
+      {mergeModalSummary && (
+        <MergeTablesModal
+          primarySummary={mergeModalSummary}
+          onClose={() => setMergeModalSummary(null)}
+        />
+      )}
+
+      {closeModalSummary && (
+        <CloseTableModal
+          summary={closeModalSummary}
+          onClose={() => setCloseModalSummary(null)}
+          onClosed={() => {
+            void resetCart({ discardResumedFromFirestore: false });
+          }}
+        />
+      )}
+
+      {historyModalSummary && (
+        <TableOrderHistoryModal
+          summary={historyModalSummary}
+          onClose={() => setHistoryModalSummary(null)}
+          onManageInOrders={() => setActiveSection('orders')}
         />
       )}
     </div>

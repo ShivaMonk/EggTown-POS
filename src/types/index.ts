@@ -21,6 +21,31 @@ export type OrderSource =
 
 export type OrderType = 'dine_in' | 'pickup' | 'delivery';
 
+export type TableStatus =
+  | 'available'
+  | 'occupied'
+  | 'reserved'
+  | 'awaiting_payment'
+  | 'requires_cleaning'
+  | 'disabled';
+
+export type TableAllocationStatus =
+  | 'unassigned'
+  | 'assigned'
+  | 'qr_assigned'
+  | 'not_applicable';
+
+export interface TableTransferEntry {
+  fromTableId?: string;
+  fromTableNumber?: string;
+  toTableId: string;
+  toTableNumber: string;
+  transferredByUid: string;
+  transferredByName: string;
+  transferredAt: string;
+  reason?: string;
+}
+
 export type OrderStatus =
   | 'new'
   | 'accepted'
@@ -121,9 +146,17 @@ export interface RestaurantSettings {
     showGstBreakdown: boolean;
   };
   printerConfig?: {
+    defaultPaperSize?: '80mm' | '58mm' | 'a4';
     receiptPrinterName: string;
     kitchenPrinterName: string;
+    a4PrinterName?: string;
+    printableMarginMm?: number;
+    receiptCopies?: number;
+    kitchenTicketCopies?: number;
+    autoPrintCustomerReceipt?: boolean;
     autoPrintKitchenTicket: boolean;
+    manualPrintMode?: boolean;
+    localBridgeUrl?: string;
   };
   paymentMethods: {
     cash: boolean;
@@ -246,6 +279,14 @@ export interface Order {
   paymentStatus: PaymentStatus;
   tableId?: string;
   tableNumber?: string;
+  tableSessionId?: string;
+  allocationStatus?: TableAllocationStatus;
+  allocatedByUid?: string;
+  allocatedByName?: string;
+  allocatedAt?: string;
+  previousTableId?: string;
+  previousTableNumber?: string;
+  tableTransferHistory?: TableTransferEntry[];
   customerId?: string;
   customerUid?: string;
   customerName?: string;
@@ -275,6 +316,11 @@ export interface Order {
   assignedStaffName?: string;
   statusHistory?: OrderStatusHistoryEntry[];
   held?: boolean;
+  heldStatus?: 'held' | 'resumed';
+  heldAt?: string;
+  resumedAt?: string;
+  resumedByUid?: string;
+  resumedByName?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -330,14 +376,42 @@ export interface DiningTable {
   tableNumber: string;
   label?: string;
   capacity: number;
-  status: 'available' | 'occupied' | 'reserved';
+  status: TableStatus;
   zone?: string;
   x: number;
   y: number;
   currentOrderId?: string;
+  activeSessionId?: string;
   mergedWith?: string;
+  mergedTableIds?: string[];
   reservationName?: string;
   reservationTime?: string;
+  qrToken?: string;
+  qrVersion?: number;
+  qrEnabled?: boolean;
+  occupiedAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface TableSession {
+  id: string;
+  environment: AppEnvironment;
+  tableId: string;
+  tableNumber: string;
+  mergedTableIds?: string[];
+  mergedTableNumbers?: string[];
+  status: 'open' | 'awaiting_payment' | 'closed';
+  orderIds: string[];
+  customerName?: string;
+  customerPhone?: string;
+  openedAt: string;
+  openedByUid?: string;
+  openedByName?: string;
+  closedAt?: string;
+  closedByUid?: string;
+  closedByName?: string;
+  closureExceptionReason?: string;
+  createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
 
@@ -348,7 +422,10 @@ export interface KitchenTicket {
   environment: AppEnvironment;
   source?: OrderSource;
   orderType?: OrderType;
+  tableId?: string;
   tableNumber?: string;
+  tableSessionId?: string;
+  allocationStatus?: TableAllocationStatus;
   status: 'new' | 'accepted' | 'preparing' | 'ready' | 'completed' | 'cancelled';
   items: OrderItem[];
   allergyAlerts?: string;

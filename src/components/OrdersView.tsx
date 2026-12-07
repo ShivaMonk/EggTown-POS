@@ -1,13 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowRightLeft,
   CheckCircle,
   Clock,
   CreditCard,
+  Download,
   FlaskConical,
   Plus,
   Printer,
   RotateCcw,
   Search,
+  UtensilsCrossed,
   Volume2,
   X,
 } from 'lucide-react';
@@ -25,7 +29,17 @@ import {
   recordOrderPayment,
   updateOrderStatusSynced,
 } from '../lib/firestoreOps';
+import {
+  formatSourceLabel,
+  getOrderOutstanding,
+  isOrderUnassignedDineIn,
+} from '../lib/tableSessionHelpers';
+import {
+  downloadPdfDocument,
+  generateOrderReceiptPdf,
+} from '../lib/printPdfService';
 import { Order, OrderSource, OrderStatus, OrderType, PaymentMethod } from '../types';
+import { AssignTableModal } from './AssignTableModal';
 import { ReceiptModal } from './ReceiptModal';
 
 const STATUS_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
@@ -48,6 +62,7 @@ export const OrdersView: React.FC = () => {
     recipes,
     ingredients,
     publicSettings,
+    privateSettings,
     userAccount,
     isManagerOrOwner,
     environment,
@@ -56,12 +71,38 @@ export const OrdersView: React.FC = () => {
     addToast,
   } = useApp();
 
+  const mergedPrintSettings = useMemo(
+    () => ({
+      ...publicSettings,
+      printerConfig: privateSettings?.printerConfig ?? publicSettings.printerConfig,
+    }),
+    [publicSettings, privateSettings]
+  );
+
+  const handleDownloadOrderPdf = async (order: Order) => {
+    try {
+      const format = mergedPrintSettings.printerConfig?.defaultPaperSize ?? '80mm';
+      const { doc, filename } = await generateOrderReceiptPdf({
+        order,
+        settings: mergedPrintSettings,
+        format,
+        staffName: userAccount?.displayName,
+      });
+      const res = downloadPdfDocument(doc, filename);
+      addToast(res.ok ? 'success' : 'warning', res.message);
+    } catch (err) {
+      addToast('error', err instanceof Error ? err.message : 'Failed to generate receipt PDF.');
+    }
+  };
+
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<string>('all');
+  const [onlyUnassignedDineIn, setOnlyUnassignedDineIn] = useState(false);
   const [search, setSearch] = useState('');
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [receiptOrder, setReceiptOrder] = useState<Order | null>(null);
+  const [assigningOrder, setAssigningOrder] = useState<Order | null>(null);
 
   // Payment modal inside Orders
   const [payingOrder, setPayingOrder] = useState<Order | null>(null);
@@ -104,9 +145,16 @@ export const OrdersView: React.FC = () => {
     }
   }, [orders, selectedOrder]);
 
+  const unassignedDineInCount = useMemo(
+    () => orders.filter((o) => isOrderUnassignedDineIn(o)).length,
+    [orders]
+  );
+
   const filteredOrders = useMemo(() => {
     const q = search.trim().toLowerCase();
     return orders.filter((o) => {
+      if (o.held) return false;
+      if (onlyUnassignedDineIn && !isOrderUnassignedDineIn(o)) return false;
       if (statusFilter !== 'all') {
         if (statusFilter === 'cancelled' && !['cancelled', 'rejected'].includes(o.status)) return false;
         else if (statusFilter === 'completed' && !['completed', 'collected'].includes(o.status)) return false;
@@ -120,7 +168,7 @@ export const OrdersView: React.FC = () => {
       }
       return true;
     });
-  }, [orders, statusFilter, sourceFilter, typeFilter, search]);
+  }, [orders, statusFilter, sourceFilter, typeFilter, onlyUnassignedDineIn, search]);
 
   const handleStatusChange = async (order: Order, nextStatus: OrderStatus) => {
     if (!userAccount) return;
@@ -407,6 +455,21 @@ export const OrdersView: React.FC = () => {
           <option value="pickup">Pickup</option>
           <option value="delivery">Delivery</option>
         </select>
+
+        <button
+          type="button"
+          onClick={() => setOnlyUnassignedDineIn((v) => !v)}
+          className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-bold transition ${
+            onlyUnassignedDineIn
+              ? 'border-amber-600 bg-amber-500 text-slate-950'
+              : unassignedDineInCount > 0
+              ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+          }`}
+        >
+          <AlertTriangle className="h-3.5 w-3.5" />
+          Unassigned Dine-in ({unassignedDineInCount})
+        </button>
       </div>
 
       {/* Orders Table (md+) / Mobile Cards (< md) & Detail Split */}
@@ -434,8 +497,13 @@ export const OrdersView: React.FC = () => {
                           #{order.orderNumber}
                         </span>
                         <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-slate-700">
-                          {order.source} · {order.orderType.replace('_', ' ')}
+                          {formatSourceLabel(order.source)} · {order.orderType.replace('_', ' ')}
                         </span>
+                        {isOrderUnassignedDineIn(order) && (
+                          <span className="rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-extrabold uppercase text-slate-950">
+                            Table Unassigned
+                          </span>
+                        )}
                       </div>
                       <p className="text-[11px] text-slate-500 mt-0.5">
                         {formatBrisbaneDateTime(order.createdAt)}
@@ -452,6 +520,18 @@ export const OrdersView: React.FC = () => {
                       {order.customerName || 'Walk-in'} · {order.items.length} item(s)
                     </span>
                     <div className="flex items-center gap-2 shrink-0">
+                      {isOrderUnassignedDineIn(order) && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setAssigningOrder(order);
+                          }}
+                          className="rounded-lg bg-[#0B162C] px-2.5 py-1 text-[11px] font-extrabold text-[#F5B700]"
+                        >
+                          Assign Table
+                        </button>
+                      )}
                       <span className={`uppercase text-[11px] ${statusTextColor(order.status)}`}>
                         {order.status.replace('_', ' ')}
                       </span>
@@ -522,11 +602,18 @@ export const OrdersView: React.FC = () => {
                         </p>
                       </td>
                       <td className="px-4 py-3">
-                        <p className="font-semibold uppercase text-slate-800">{order.source}</p>
-                        <p className="text-[11px] text-slate-500 capitalize">
-                          {order.orderType.replace('_', ' ')}
-                          {order.tableNumber ? ` · T${order.tableNumber}` : ''}
-                        </p>
+                        <p className="font-semibold uppercase text-slate-800">{formatSourceLabel(order.source)}</p>
+                        <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                          <span className="text-[11px] text-slate-500 capitalize">
+                            {order.orderType.replace('_', ' ')}
+                            {order.tableNumber ? ` · Table ${order.tableNumber}` : ''}
+                          </span>
+                          {isOrderUnassignedDineIn(order) && (
+                            <span className="rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-extrabold uppercase text-slate-950">
+                              Unassigned
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-4 py-3">
                         <p className="font-medium text-slate-800">{order.customerName || 'Walk-in'}</p>
@@ -554,14 +641,32 @@ export const OrdersView: React.FC = () => {
                         {formatAUD(order.total)}
                       </td>
                       <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          onClick={() => setReceiptOrder(order)}
-                          className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-100"
-                          title="Print Receipt / Invoice"
-                        >
-                          <Printer className="h-3.5 w-3.5" />
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          {order.orderType === 'dine_in' &&
+                            !['cancelled', 'rejected', 'refunded'].includes(order.status) &&
+                            (order.status !== 'completed' || getOrderOutstanding(order) > 0) && (
+                              <button
+                                type="button"
+                                onClick={() => setAssigningOrder(order)}
+                                className={`rounded-md px-2 py-1 text-[11px] font-extrabold ${
+                                  isOrderUnassignedDineIn(order)
+                                    ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                                    : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                                }`}
+                                title="Assign or Change Table"
+                              >
+                                {isOrderUnassignedDineIn(order) ? 'Assign Table' : `T${order.tableNumber}`}
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            onClick={() => setReceiptOrder(order)}
+                            className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-100"
+                            title="Print Receipt / Invoice"
+                          >
+                            <Printer className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -668,19 +773,64 @@ export const OrdersView: React.FC = () => {
               )}
             </div>
 
+            {/* Dine-In Table Allocation Box */}
+            {selectedOrder.orderType === 'dine_in' && (
+              <div
+                className={`rounded-xl border p-3 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                  isOrderUnassignedDineIn(selectedOrder)
+                    ? 'border-amber-300 bg-amber-50 text-amber-950'
+                    : 'border-slate-200 bg-slate-50 text-slate-800'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <UtensilsCrossed className="h-4 w-4 shrink-0" />
+                  <div>
+                    <p className="font-extrabold">
+                      {selectedOrder.tableNumber
+                        ? `Allocated to Table ${selectedOrder.tableNumber}`
+                        : 'Table Unassigned — Allocation Required'}
+                    </p>
+                    <p className="text-[11px] opacity-80">
+                      {selectedOrder.tableSessionId
+                        ? `Session ${selectedOrder.tableSessionId.slice(-8)}`
+                        : 'No active table session linked yet'}
+                      {selectedOrder.allocatedByName
+                        ? ` · By ${selectedOrder.allocatedByName}`
+                        : ''}
+                    </p>
+                  </div>
+                </div>
+                {!['cancelled', 'rejected', 'refunded'].includes(selectedOrder.status) &&
+                  (selectedOrder.status !== 'completed' || getOrderOutstanding(selectedOrder) > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => setAssigningOrder(selectedOrder)}
+                    className="rounded-lg bg-[#0B162C] px-3 py-1.5 text-xs font-extrabold text-[#F5B700] hover:bg-[#132347]"
+                  >
+                    {selectedOrder.tableNumber ? 'Change Table' : 'Assign Table'}
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-200">
-              {selectedOrder.paidAmount < selectedOrder.total - 0.01 && (
+              {getOrderOutstanding(selectedOrder) > 0.01 ? (
                 <button
                   type="button"
                   onClick={() => {
                     setPayingOrder(selectedOrder);
-                    setPayAmount(roundMoney(selectedOrder.total - selectedOrder.paidAmount).toFixed(2));
+                    setPayAmount(getOrderOutstanding(selectedOrder).toFixed(2));
                   }}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-700"
                 >
                   <CreditCard className="h-3.5 w-3.5" />
-                  Record Payment
+                  Record Payment ({formatAUD(getOrderOutstanding(selectedOrder))})
                 </button>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs font-bold text-emerald-800">
+                  <CheckCircle className="h-3.5 w-3.5" />
+                  Paid in Full
+                </span>
               )}
               {isManagerOrOwner && selectedOrder.paidAmount > selectedOrder.refundedAmount && (
                 <button
@@ -701,9 +851,39 @@ export const OrdersView: React.FC = () => {
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
                 <Printer className="h-3.5 w-3.5" />
-                Receipt / KOT
+                Print / Receipt
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDownloadOrderPdf(selectedOrder)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B162C] px-3 py-2 text-xs font-bold text-[#F5B700] hover:bg-[#132347]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Download PDF
               </button>
             </div>
+
+            {/* Table Transfer History */}
+            {selectedOrder.tableTransferHistory && selectedOrder.tableTransferHistory.length > 0 && (
+              <div className="border-t border-slate-200 pt-3">
+                <p className="text-xs font-semibold text-slate-500 mb-1.5 flex items-center gap-1.5">
+                  <ArrowRightLeft className="h-3.5 w-3.5" /> Table Transfer History
+                </p>
+                <div className="space-y-1 text-[11px] text-slate-600">
+                  {selectedOrder.tableTransferHistory.map((tr, i) => (
+                    <div key={i} className="flex justify-between gap-2">
+                      <span>
+                        T{tr.fromTableNumber || '?'} → T{tr.toTableNumber} ({tr.transferredByName})
+                        {tr.reason ? ` · ${tr.reason}` : ''}
+                      </span>
+                      <span className="shrink-0 font-mono text-slate-400">
+                        {formatBrisbaneDateTime(tr.transferredAt)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Status History */}
             {selectedOrder.statusHistory && selectedOrder.statusHistory.length > 0 && (
@@ -935,8 +1115,17 @@ export const OrdersView: React.FC = () => {
       {receiptOrder && (
         <ReceiptModal
           order={receiptOrder}
-          settings={publicSettings}
+          settings={mergedPrintSettings}
+          environment={environment}
+          staffName={userAccount?.displayName}
           onClose={() => setReceiptOrder(null)}
+        />
+      )}
+
+      {assigningOrder && (
+        <AssignTableModal
+          order={assigningOrder}
+          onClose={() => setAssigningOrder(null)}
         />
       )}
     </div>

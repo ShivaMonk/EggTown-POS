@@ -105,6 +105,7 @@ function EggTownShell() {
     orders,
     kitchenTickets,
     deliveries,
+    unassignedDineInCount,
     publicSettings,
   } = useApp();
 
@@ -152,6 +153,7 @@ function EggTownShell() {
         label: 'POS Terminal',
         icon: ShoppingCart,
         roles: ['owner', 'manager', 'cashier'],
+        badge: unassignedDineInCount || undefined,
       },
       {
         id: 'orders',
@@ -172,6 +174,7 @@ function EggTownShell() {
         label: 'Tables & QR',
         icon: UtensilsCrossed,
         roles: ['owner', 'manager', 'cashier'],
+        badge: unassignedDineInCount || undefined,
       },
       {
         id: 'menu',
@@ -236,7 +239,7 @@ function EggTownShell() {
         roles: ['owner', 'manager'],
       },
     ],
-    [pendingOrdersCount, activeKdsCount, activeDeliveriesCount]
+    [pendingOrdersCount, activeKdsCount, activeDeliveriesCount, unassignedDineInCount]
   );
 
   const visibleNav = useMemo(

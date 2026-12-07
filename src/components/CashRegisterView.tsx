@@ -5,6 +5,7 @@ import {
   Banknote,
   CheckCircle2,
   ClipboardCheck,
+  Download,
   Lock,
   Plus,
   Printer,
@@ -19,10 +20,33 @@ import {
 } from '../lib/calculations';
 import { db } from '../lib/firebase';
 import { cleanPayload, logAudit } from '../lib/firestoreOps';
+import {
+  buildCashRegisterPrintHtml,
+  downloadPdfDocument,
+  generateCashRegisterPdf,
+  printDocumentHtml,
+} from '../lib/printPdfService';
 import { CashRegisterShift } from '../types';
 
 export function CashRegisterView() {
-  const { cashShifts, environment, userAccount, isManagerOrOwner, isPosStaff, addToast } = useApp();
+  const {
+    cashShifts,
+    publicSettings,
+    privateSettings,
+    environment,
+    userAccount,
+    isManagerOrOwner,
+    isPosStaff,
+    addToast,
+  } = useApp();
+
+  const mergedPrintSettings = useMemo(
+    () => ({
+      ...publicSettings,
+      printerConfig: privateSettings?.printerConfig ?? publicSettings.printerConfig,
+    }),
+    [publicSettings, privateSettings]
+  );
 
   const [openingBalance, setOpeningBalance] = useState('200.00');
   const [openingNotes, setOpeningNotes] = useState('');
@@ -212,6 +236,39 @@ export function CashRegisterView() {
     }
   };
 
+  const handlePrintCashReport = async () => {
+    const htmlBody = buildCashRegisterPrintHtml({
+      shifts: cashShifts,
+      settings: mergedPrintSettings,
+      environment,
+      generatedBy: userAccount?.displayName || 'Staff',
+    });
+    const res = await printDocumentHtml({
+      title: 'Cash Register Reconciliation',
+      htmlBody,
+      paperSize: 'a4',
+      marginMm: 8,
+      copies: 1,
+    });
+    addToast(res.ok ? 'success' : 'warning', res.message);
+  };
+
+  const handleDownloadCashPdf = async () => {
+    try {
+      const { doc: pdfDoc, filename } = await generateCashRegisterPdf({
+        shifts: cashShifts,
+        openShift,
+        settings: mergedPrintSettings,
+        environment,
+        generatedBy: userAccount?.displayName || 'Staff',
+      });
+      const res = downloadPdfDocument(pdfDoc, filename);
+      addToast(res.ok ? 'success' : 'warning', res.message);
+    } catch (err) {
+      addToast('error', err instanceof Error ? err.message : 'Failed to generate cash reconciliation PDF.');
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 bg-white border border-slate-200 rounded-xl p-5">
@@ -223,12 +280,22 @@ export function CashRegisterView() {
             Track opening float, live POS cash payments, cash payouts, drawer variance, and manager sign-off.
           </p>
         </div>
-        <button
-          onClick={() => window.print()}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-navy-950 text-white hover:bg-navy-900"
-        >
-          <Printer className="w-4 h-4" /> Print Reconciliation
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handlePrintCashReport}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
+          >
+            <Printer className="w-4 h-4" /> Print Report
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadCashPdf}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-lg bg-[#0B162C] text-[#F5B700] hover:bg-[#132347]"
+          >
+            <Download className="w-4 h-4" /> Download PDF
+          </button>
+        </div>
       </div>
 
       {/* Active Shift OR Open New Shift */}

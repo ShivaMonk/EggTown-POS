@@ -1,10 +1,16 @@
-import React, { useState } from 'react';
-import { AlertTriangle, BookOpen, Package, Plus, Truck, X } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { AlertTriangle, BookOpen, Download, Package, Plus, Printer, Truck, X } from 'lucide-react';
 import { doc, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
 import { useApp } from '../contexts/AppContext';
 import { formatAUD, formatBrisbaneDateTime, generateId, roundMoney } from '../lib/calculations';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { cleanPayload } from '../lib/firestoreOps';
+import {
+  buildInventoryPrintHtml,
+  downloadPdfDocument,
+  generateInventoryReportPdf,
+  printDocumentHtml,
+} from '../lib/printPdfService';
 import { Ingredient, RecipeIngredientLine } from '../types';
 
 export const InventoryView: React.FC = () => {
@@ -14,11 +20,54 @@ export const InventoryView: React.FC = () => {
     inventoryTransactions,
     suppliers,
     products,
+    publicSettings,
+    privateSettings,
     userAccount,
     isManagerOrOwner,
     environment,
     addToast,
   } = useApp();
+
+  const mergedPrintSettings = useMemo(
+    () => ({
+      ...publicSettings,
+      printerConfig: privateSettings?.printerConfig ?? publicSettings.printerConfig,
+    }),
+    [publicSettings, privateSettings]
+  );
+
+  const handlePrintInventoryReport = async () => {
+    const htmlBody = buildInventoryPrintHtml({
+      ingredients,
+      settings: mergedPrintSettings,
+      environment,
+      generatedBy: userAccount?.displayName || 'Staff',
+    });
+    const res = await printDocumentHtml({
+      title: 'EggTown Inventory Stock Report',
+      htmlBody,
+      paperSize: 'a4',
+      marginMm: 8,
+      copies: 1,
+    });
+    addToast(res.ok ? 'success' : 'warning', res.message);
+  };
+
+  const handleDownloadInventoryPdf = async () => {
+    try {
+      const { doc: pdfDoc, filename } = await generateInventoryReportPdf({
+        ingredients,
+        transactions: inventoryTransactions,
+        settings: mergedPrintSettings,
+        environment,
+        generatedBy: userAccount?.displayName || 'Staff',
+      });
+      const res = downloadPdfDocument(pdfDoc, filename);
+      addToast(res.ok ? 'success' : 'warning', res.message);
+    } catch (err) {
+      addToast('error', err instanceof Error ? err.message : 'Failed to generate inventory PDF.');
+    }
+  };
 
   const [tab, setTab] = useState<'stock' | 'recipes' | 'history' | 'suppliers'>('stock');
 
@@ -215,27 +264,46 @@ export const InventoryView: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-1 rounded-lg bg-white p-1 border border-slate-200">
-          {([
-            ['stock', 'Ingredients'],
-            ['recipes', 'Recipes & Food Cost'],
-            ['history', 'Stock Ledger'],
-            ['suppliers', 'Suppliers'],
-          ] as const).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => {
-                setTab(key);
-                if (key === 'recipes' && selectedProductId) loadRecipeForProduct(selectedProductId);
-              }}
-              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
-                tab === key ? 'bg-[#0B162C] text-[#F5B700]' : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handlePrintInventoryReport}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <Printer className="h-3.5 w-3.5" />
+            Print Stock
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadInventoryPdf}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B162C] px-3 py-1.5 text-xs font-bold text-[#F5B700] hover:bg-[#132347]"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Download PDF
+          </button>
+
+          <div className="flex items-center gap-1 rounded-lg bg-white p-1 border border-slate-200">
+            {([
+              ['stock', 'Ingredients'],
+              ['recipes', 'Recipes & Food Cost'],
+              ['history', 'Stock Ledger'],
+              ['suppliers', 'Suppliers'],
+            ] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => {
+                  setTab(key);
+                  if (key === 'recipes' && selectedProductId) loadRecipeForProduct(selectedProductId);
+                }}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+                  tab === key ? 'bg-[#0B162C] text-[#F5B700]' : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 

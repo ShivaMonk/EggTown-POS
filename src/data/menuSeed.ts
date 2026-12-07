@@ -70,9 +70,17 @@ export const DEFAULT_PRIVATE_SETTINGS: Omit<RestaurantSettings, 'updatedAt'> = {
   id: 'private',
   scope: 'private',
   printerConfig: {
+    defaultPaperSize: '80mm',
     receiptPrinterName: 'Thermal Counter 80mm',
-    kitchenPrinterName: 'Kitchen Pass Printer',
+    kitchenPrinterName: 'Kitchen Pass Printer 80mm',
+    a4PrinterName: 'Office A4 Laser Printer',
+    printableMarginMm: 3,
+    receiptCopies: 1,
+    kitchenTicketCopies: 1,
+    autoPrintCustomerReceipt: false,
     autoPrintKitchenTicket: false,
+    manualPrintMode: true,
+    localBridgeUrl: '',
   },
   integrations: {
     ubereats: { enabled: false, mode: 'sandbox', storeId: '', notes: 'Disabled by default until approved Merchant API credentials are added.' },

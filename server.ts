@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import fs from 'fs';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -140,7 +141,7 @@ async function startServer() {
   // Capture raw body for webhook signature verification while parsing JSON
   app.use(
     express.json({
-      limit: '1mb',
+      limit: '5mb',
       verify: (req, _res, buf) => {
         (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
       },
@@ -584,6 +585,250 @@ async function startServer() {
       return;
     }
     res.json({ ok: true, accepted: true, eventId });
+  });
+
+  // =========================================================================
+  // Backend Table QR Validation (Authoritative Firestore Verification)
+  // =========================================================================
+  let cachedFirebaseConfig: { projectId?: string; firestoreDatabaseId?: string } | null = null;
+  function getFirebaseConfig() {
+    if (cachedFirebaseConfig) return cachedFirebaseConfig;
+    try {
+      const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+      const raw = fs.readFileSync(cfgPath, 'utf-8');
+      cachedFirebaseConfig = JSON.parse(raw) as { projectId?: string; firestoreDatabaseId?: string };
+    } catch {
+      cachedFirebaseConfig = {};
+    }
+    return cachedFirebaseConfig;
+  }
+
+  function decodeFirestoreValue(val: Record<string, unknown> | undefined): unknown {
+    if (!val || typeof val !== 'object') return undefined;
+    if ('stringValue' in val) return val.stringValue;
+    if ('integerValue' in val) return Number(val.integerValue);
+    if ('doubleValue' in val) return Number(val.doubleValue);
+    if ('booleanValue' in val) return Boolean(val.booleanValue);
+    if ('nullValue' in val) return null;
+    if ('arrayValue' in val) {
+      const arr = (val.arrayValue as { values?: Record<string, unknown>[] })?.values ?? [];
+      return arr.map((v) => decodeFirestoreValue(v));
+    }
+    return undefined;
+  }
+
+  function parseFirestoreTableDoc(docObj: { name?: string; fields?: Record<string, Record<string, unknown>> }) {
+    const id = String(docObj.name ?? '').split('/').pop() || '';
+    const f = docObj.fields ?? {};
+    return {
+      id,
+      tableNumber: String(decodeFirestoreValue(f.tableNumber) ?? ''),
+      label: decodeFirestoreValue(f.label) as string | undefined,
+      capacity: Number(decodeFirestoreValue(f.capacity) ?? 4),
+      status: String(decodeFirestoreValue(f.status) ?? 'available'),
+      zone: decodeFirestoreValue(f.zone) as string | undefined,
+      activeSessionId: decodeFirestoreValue(f.activeSessionId) as string | undefined,
+      qrToken: decodeFirestoreValue(f.qrToken) as string | undefined,
+      qrVersion: Number(decodeFirestoreValue(f.qrVersion) ?? 1),
+      qrEnabled: decodeFirestoreValue(f.qrEnabled) !== false,
+    };
+  }
+
+  app.post('/api/tables/validate-qr', async (req, res) => {
+    try {
+      const rawTableId = typeof req.body?.tableId === 'string' ? req.body.tableId.trim() : '';
+      const rawTableNumber = typeof req.body?.tableNumber === 'string' ? req.body.tableNumber.trim() : '';
+      const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+
+      if (!rawTableId && !rawTableNumber) {
+        res.status(400).json({ valid: false, error: 'Missing table identifier in QR code.' });
+        return;
+      }
+
+      if (rawTableId && !/^[A-Za-z0-9_-]{1,64}$/.test(rawTableId)) {
+        res.status(400).json({ valid: false, error: 'Invalid table ID format.' });
+        return;
+      }
+      if (rawTableNumber && !/^[A-Za-z0-9 _-]{1,24}$/.test(rawTableNumber)) {
+        res.status(400).json({ valid: false, error: 'Invalid table number format.' });
+        return;
+      }
+
+      const cfg = getFirebaseConfig();
+      const projectId = cfg.projectId;
+      const databaseId = cfg.firestoreDatabaseId || '(default)';
+      if (!projectId) {
+        res.status(503).json({ valid: false, error: 'Table verification service unavailable.' });
+        return;
+      }
+
+      const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/tables`;
+      let matchedTable: ReturnType<typeof parseFirestoreTableDoc> | null = null;
+
+      if (rawTableId) {
+        const directRes = await fetch(`${baseUrl}/${encodeURIComponent(rawTableId)}`);
+        if (directRes.ok) {
+          const docJson = (await directRes.json()) as { name?: string; fields?: Record<string, Record<string, unknown>> };
+          matchedTable = parseFirestoreTableDoc(docJson);
+        }
+      }
+
+      if (!matchedTable && rawTableNumber) {
+        const listRes = await fetch(`${baseUrl}?pageSize=100`);
+        if (listRes.ok) {
+          const listJson = (await listRes.json()) as {
+            documents?: Array<{ name?: string; fields?: Record<string, Record<string, unknown>> }>;
+          };
+          const normalizedNeedle = rawTableNumber.replace(/^T/i, '').toLowerCase();
+          for (const d of listJson.documents ?? []) {
+            const parsed = parseFirestoreTableDoc(d);
+            const normalizedNum = parsed.tableNumber.replace(/^T/i, '').toLowerCase();
+            if (
+              parsed.tableNumber.toLowerCase() === rawTableNumber.toLowerCase() ||
+              normalizedNum === normalizedNeedle
+            ) {
+              matchedTable = parsed;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!matchedTable) {
+        res.status(404).json({
+          valid: false,
+          error: 'Table not recognised. Please scan a valid table QR code or ask restaurant staff.',
+        });
+        return;
+      }
+
+      if (matchedTable.status === 'disabled') {
+        res.status(403).json({
+          valid: false,
+          error: `Table ${matchedTable.tableNumber} is currently disabled. Please ask staff for assistance.`,
+        });
+        return;
+      }
+
+      if (!matchedTable.qrEnabled) {
+        res.status(403).json({
+          valid: false,
+          error: `QR ordering is disabled for Table ${matchedTable.tableNumber}. Please order with staff.`,
+        });
+        return;
+      }
+
+      // If table has a configured qrToken, require matching token (timing-safe comparison)
+      if (matchedTable.qrToken) {
+        const expectedBuf = Buffer.from(matchedTable.qrToken);
+        const providedBuf = Buffer.from(rawToken);
+        if (
+          !rawToken ||
+          expectedBuf.length !== providedBuf.length ||
+          !crypto.timingSafeEqual(expectedBuf, providedBuf)
+        ) {
+          res.status(403).json({
+            valid: false,
+            error: `This QR code for Table ${matchedTable.tableNumber} has expired or been regenerated. Please scan the updated table QR.`,
+          });
+          return;
+        }
+      }
+
+      res.json({
+        valid: true,
+        table: {
+          id: matchedTable.id,
+          tableNumber: matchedTable.tableNumber,
+          label: matchedTable.label,
+          capacity: matchedTable.capacity,
+          status: matchedTable.status,
+          zone: matchedTable.zone,
+          activeSessionId: matchedTable.activeSessionId || null,
+          qrVersion: matchedTable.qrVersion,
+        },
+      });
+    } catch (error) {
+      console.error('QR validation error:', error);
+      res.status(500).json({ valid: false, error: 'Could not verify table QR code right now.' });
+    }
+  });
+
+  // =========================================================================
+  // Direct PDF Receipt / Invoice Email Delivery (Resend API when configured)
+  // =========================================================================
+  app.post('/api/receipts/email', async (req, res) => {
+    try {
+      const to = typeof req.body?.to === 'string' ? req.body.to.trim() : '';
+      const subject = typeof req.body?.subject === 'string' ? req.body.subject.trim().slice(0, 200) : '';
+      const textBody = typeof req.body?.textBody === 'string' ? req.body.textBody.trim().slice(0, 8000) : '';
+      const filename = typeof req.body?.filename === 'string' ? req.body.filename.trim().replace(/[^a-zA-Z0-9._-]/g, '_') : 'EggTown_Receipt.pdf';
+      const pdfBase64 = typeof req.body?.pdfBase64 === 'string' ? req.body.pdfBase64.trim() : '';
+
+      if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+        res.status(400).json({ sent: false, configured: false, error: 'Please enter a valid recipient email address.' });
+        return;
+      }
+
+      const resendKey = process.env.RESEND_API_KEY?.trim();
+      if (!resendKey) {
+        res.json({
+          sent: false,
+          configured: false,
+          message: 'Direct email delivery is not configured on the server (RESEND_API_KEY missing).',
+        });
+        return;
+      }
+
+      const fromEmail =
+        process.env.RESEND_FROM_EMAIL?.trim() || 'The Egg Town Brisbane <onboarding@resend.dev>';
+
+      const payload: Record<string, unknown> = {
+        from: fromEmail,
+        to: [to],
+        subject: subject || 'Your Receipt — The Egg Town Brisbane',
+        text: textBody || 'Thank you for dining with The Egg Town Brisbane. Your receipt PDF is attached.',
+      };
+
+      if (pdfBase64 && pdfBase64.length <= 4_500_000) {
+        payload.attachments = [
+          {
+            filename: filename.endsWith('.pdf') ? filename : `${filename}.pdf`,
+            content: pdfBase64,
+          },
+        ];
+      }
+
+      const emailRes = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!emailRes.ok) {
+        const errText = await emailRes.text().catch(() => '');
+        res.status(502).json({
+          sent: false,
+          configured: true,
+          error: `Email service rejected request (${emailRes.status}). ${errText.slice(0, 140)}`,
+        });
+        return;
+      }
+
+      const data = (await emailRes.json()) as { id?: string };
+      res.json({
+        sent: true,
+        configured: true,
+        emailId: data.id || null,
+        message: `Receipt PDF emailed directly to ${to}.`,
+      });
+    } catch (error) {
+      console.error('Receipt email error:', error);
+      res.status(500).json({ sent: false, configured: true, error: 'Failed to send receipt email.' });
+    }
   });
 
   // Mount Vite dev server or production static files

@@ -50,9 +50,11 @@ import {
   RefundRecord,
   RestaurantSettings,
   Supplier,
+  TableSession,
   UserAccount,
   UserRole,
 } from '../types';
+import { isOrderUnassignedDineIn } from '../lib/tableSessionHelpers';
 
 export interface ToastMessage {
   id: string;
@@ -86,6 +88,9 @@ interface AppContextValue {
   navigateToFilteredOrders: (preset: { status?: string; source?: string; orderType?: string; dateRange?: string }) => void;
   activeTableForPos: DiningTable | null;
   setActiveTableForPos: (table: DiningTable | null) => void;
+  posInitialTab: 'new_order' | 'live_orders' | 'unassigned_dine_in' | 'active_tables' | 'held_orders' | null;
+  setPosInitialTab: (tab: 'new_order' | 'live_orders' | 'unassigned_dine_in' | 'active_tables' | 'held_orders' | null) => void;
+  unassignedDineInCount: number;
 
   // Live Firestore Data
   publicSettings: RestaurantSettings;
@@ -98,6 +103,7 @@ interface AppContextValue {
   refunds: RefundRecord[];
   customers: CustomerProfile[];
   tables: DiningTable[];
+  tableSessions: TableSession[];
   kitchenTickets: KitchenTicket[];
   deliveries: DeliveryAssignment[];
   drivers: DriverProfile[];
@@ -152,6 +158,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     dateRange?: string;
   } | null>(null);
   const [activeTableForPos, setActiveTableForPos] = useState<DiningTable | null>(null);
+  const [posInitialTab, setPosInitialTab] = useState<
+    'new_order' | 'live_orders' | 'unassigned_dine_in' | 'active_tables' | 'held_orders' | null
+  >(null);
 
   // Catalog & settings state (initialised from clean real menu defaults while Firestore syncs)
   const [publicSettings, setPublicSettings] = useState<RestaurantSettings>(
@@ -177,6 +186,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [refunds, setRefunds] = useState<RefundRecord[]>([]);
   const [customers, setCustomers] = useState<CustomerProfile[]>([]);
   const [tables, setTables] = useState<DiningTable[]>([]);
+  const [tableSessions, setTableSessions] = useState<TableSession[]>([]);
   const [kitchenTickets, setKitchenTickets] = useState<KitchenTicket[]>([]);
   const [deliveries, setDeliveries] = useState<DeliveryAssignment[]>([]);
   const [drivers, setDrivers] = useState<DriverProfile[]>([]);
@@ -209,15 +219,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  // Derived RBAC flags
-  const role: UserRole = userAccount?.role ?? 'customer';
-  const isOwner = role === 'owner';
-  const isManagerOrOwner = role === 'owner' || role === 'manager';
-  const isPosStaff = role === 'owner' || role === 'manager' || role === 'cashier';
-  const isKitchenStaff = role === 'owner' || role === 'manager' || role === 'kitchen';
-  const isDriverStaff = role === 'owner' || role === 'manager' || role === 'driver';
-  const isAccountsStaff = role === 'owner' || role === 'manager' || role === 'accounts';
-  const isAnyStaff = role !== 'customer' && Boolean(userAccount && userAccount.status === 'active');
+  // Derived RBAC flags (case-insensitive & admin/administrator-normalized)
+  const rawRoleNormalized = String(userAccount?.role ?? 'customer').trim().toLowerCase();
+  const normalizedStatus = String(userAccount?.status ?? '').trim().toLowerCase();
+  const isOwnerLevel =
+    rawRoleNormalized === 'owner' ||
+    rawRoleNormalized === 'admin' ||
+    rawRoleNormalized === 'administrator';
+  const role: UserRole = isOwnerLevel
+    ? 'owner'
+    : ((['manager', 'cashier', 'kitchen', 'driver', 'accounts', 'customer'].includes(rawRoleNormalized)
+        ? rawRoleNormalized
+        : 'customer') as UserRole);
+  const isOwner = isOwnerLevel;
+  const isManagerOrOwner = isOwnerLevel || role === 'manager';
+  const isPosStaff = isOwnerLevel || role === 'manager' || role === 'cashier';
+  const isKitchenStaff = isOwnerLevel || role === 'manager' || role === 'kitchen';
+  const isDriverStaff = isOwnerLevel || role === 'manager' || role === 'driver';
+  const isAccountsStaff = isOwnerLevel || role === 'manager' || role === 'accounts';
+  const isAnyStaff = role !== 'customer' && Boolean(userAccount && normalizedStatus === 'active');
 
   // Firebase Auth listener + zero-trust profile provisioning
   useEffect(() => {
@@ -278,8 +298,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           const data = snap.data() as Omit<UserAccount, 'id'>;
           let account: UserAccount = { id: snap.id, ...data };
 
-          // Self-heal bootstrapped owner account if an earlier profile existed with customer role
-          if (isBootstrappedOwner && (account.role !== 'owner' || account.status !== 'active')) {
+          // Self-heal bootstrapped owner account if an earlier profile existed with non-owner role/status
+          const existingRoleLower = String(account.role || '').trim().toLowerCase();
+          const existingStatusLower = String(account.status || '').trim().toLowerCase();
+          if (isBootstrappedOwner && (existingRoleLower !== 'owner' || existingStatusLower !== 'active')) {
             await setDoc(
               userRef,
               {
@@ -306,13 +328,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setUserAccount(account);
 
           // Route non-staff users to their dedicated portal automatically
-          if (account.role === 'customer') {
+          const resolvedRoleLower = String(account.role || 'customer').trim().toLowerCase();
+          if (resolvedRoleLower === 'customer') {
             setActiveSection('storefront');
-          } else if (account.role === 'kitchen') {
+          } else if (resolvedRoleLower === 'kitchen') {
             setActiveSection((prev) => (prev === 'dashboard' ? 'kds' : prev));
-          } else if (account.role === 'driver') {
+          } else if (resolvedRoleLower === 'driver') {
             setActiveSection((prev) => (prev === 'dashboard' ? 'driver_portal' : prev));
-          } else if (account.role === 'cashier') {
+          } else if (resolvedRoleLower === 'cashier') {
             setActiveSection((prev) => (prev === 'dashboard' ? 'pos' : prev));
           }
         }
@@ -457,8 +480,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // Authenticated & Role-Scoped Operational Subscriptions (Strict RBAC + Environment Isolation)
   const uid = firebaseUser?.uid;
   const emailVerified = Boolean(firebaseUser?.emailVerified);
-  const userRole = userAccount?.role;
-  const userStatus = userAccount?.status;
+  const userRole = userAccount?.role ? String(userAccount.role).trim().toLowerCase() : undefined;
+  const userStatus = userAccount?.status ? String(userAccount.status).trim().toLowerCase() : undefined;
 
   useEffect(() => {
     if (!authReady || !uid || !emailVerified || !userRole || userStatus !== 'active') {
@@ -472,10 +495,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     const unsubs: Array<() => void> = [];
     const staffRole = userRole !== 'customer';
-    const posOrAccounts = ['owner', 'manager', 'cashier', 'accounts'].includes(userRole);
-    const managerOrOwner = ['owner', 'manager'].includes(userRole);
-    const accountsOrMgr = ['owner', 'manager', 'accounts'].includes(userRole);
-    const kitchenOrPos = ['owner', 'manager', 'cashier', 'kitchen'].includes(userRole);
+    const ownerRoles = ['owner', 'admin', 'administrator'];
+    const posOrAccounts = [...ownerRoles, 'manager', 'cashier', 'accounts'].includes(userRole);
+    const managerOrOwner = [...ownerRoles, 'manager'].includes(userRole);
+    const accountsOrMgr = [...ownerRoles, 'manager', 'accounts'].includes(userRole);
+    const kitchenOrPos = [...ownerRoles, 'manager', 'cashier', 'kitchen'].includes(userRole);
 
     // 1. Orders subscription (strictly scoped by role and environment)
     const ordersQ = kitchenOrPos || accountsOrMgr
@@ -539,6 +563,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           (err) => handleFirestoreError(err, OperationType.LIST, 'kitchen_tickets')
         )
       );
+
+      // 2b. Live Table Sessions (POS, Kitchen & Accounts — environment-isolated)
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'table_sessions'), where('environment', '==', environment), limit(200)),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Omit<TableSession, 'id'>) }))
+              .sort((a, b) => (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0));
+            setTableSessions(list);
+          },
+          (err) => {
+            console.warn('table_sessions listener warning:', err);
+          }
+        )
+      );
     }
 
     // 3. Payments (POS & Accounts)
@@ -588,7 +628,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     // 4. Deliveries & Drivers
-    if (['owner', 'manager', 'cashier'].includes(userRole)) {
+    if ([...ownerRoles, 'manager', 'cashier'].includes(userRole)) {
       unsubs.push(
         onSnapshot(
           query(collection(db, 'deliveries'), where('environment', '==', environment), limit(150)),
@@ -628,7 +668,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     // 5. Ingredients & Inventory Transactions
-    if (['owner', 'manager', 'kitchen', 'accounts'].includes(userRole)) {
+    if ([...ownerRoles, 'manager', 'kitchen', 'accounts'].includes(userRole)) {
       unsubs.push(
         onSnapshot(
           query(collection(db, 'ingredients'), limit(200)),
@@ -783,6 +823,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const unassignedDineInCount = useMemo(
+    () => orders.filter((o) => isOrderUnassignedDineIn(o)).length,
+    [orders]
+  );
+
   const value: AppContextValue = {
     firebaseUser,
     userAccount,
@@ -806,6 +851,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     navigateToFilteredOrders,
     activeTableForPos,
     setActiveTableForPos,
+    posInitialTab,
+    setPosInitialTab,
+    unassignedDineInCount,
     publicSettings,
     privateSettings,
     categories,
@@ -816,6 +864,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     refunds,
     customers,
     tables,
+    tableSessions,
     kitchenTickets,
     deliveries,
     drivers,
