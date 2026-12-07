@@ -2680,12 +2680,13 @@ export const StorefrontView: React.FC = () => {
                                   'preparing',
                                   'ready',
                                   'collected',
+                                  'served',
                                   'out_for_delivery',
                                   'completed',
                                 ].indexOf(trackedOrder.status);
                                 const reached =
                                   orderIdx >= idx ||
-                                  (idx === 4 && ['completed', 'collected'].includes(trackedOrder.status));
+                                  (idx === 4 && ['completed', 'collected', 'served'].includes(trackedOrder.status));
                                 return (
                                   <div key={step} className="text-center">
                                     <div className={`h-2 rounded-full ${reached ? 'bg-emerald-600' : 'bg-slate-200'}`} />

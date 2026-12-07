@@ -11,6 +11,7 @@ import {
   User,
   Utensils,
   X,
+  XCircle,
 } from 'lucide-react';
 import { formatAUD, formatBrisbaneDateTime } from '../lib/calculations';
 import { checkHeldOrderDeletable, formatHeldDuration } from '../lib/heldOrderHelpers';
@@ -29,11 +30,13 @@ interface HeldOrdersManagerProps {
   onClose?: () => void;
   onResume: (order: Order) => void;
   onCompleteDirect?: (order: Order) => void;
+  onCancelOne?: (order: Order) => Promise<void>;
   onDeleteOne: (order: Order) => Promise<void>;
   onDeleteMany: (orders: Order[], reason: string) => Promise<BulkDeleteResult>;
 }
 
 type ConfirmAction =
+  | { type: 'single_cancel'; order: Order }
   | { type: 'single'; order: Order }
   | { type: 'selected'; orders: Order[] }
   | { type: 'clear_all'; orders: Order[] }
@@ -46,6 +49,7 @@ export const HeldOrdersManager: React.FC<HeldOrdersManagerProps> = ({
   onClose,
   onResume,
   onCompleteDirect,
+  onCancelOne,
   onDeleteOne,
   onDeleteMany,
 }) => {
@@ -103,7 +107,10 @@ export const HeldOrdersManager: React.FC<HeldOrdersManagerProps> = ({
     setBusy(true);
     setLastResult(null);
     try {
-      if (confirmAction.type === 'single') {
+      if (confirmAction.type === 'single_cancel' && onCancelOne) {
+        await onCancelOne(confirmAction.order);
+        setSelectedIds((prev) => prev.filter((id) => id !== confirmAction.order.id));
+      } else if (confirmAction.type === 'single') {
         await onDeleteOne(confirmAction.order);
         setSelectedIds((prev) => prev.filter((id) => id !== confirmAction.order.id));
       } else if (confirmAction.type === 'selected') {
@@ -388,7 +395,7 @@ export const HeldOrdersManager: React.FC<HeldOrdersManagerProps> = ({
                         <span>Resume in Cart</span>
                       </button>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         onClick={() => setDetailOrder(ho)}
@@ -396,8 +403,25 @@ export const HeldOrdersManager: React.FC<HeldOrdersManagerProps> = ({
                         title="View Order Details"
                       >
                         <Eye className="h-3.5 w-3.5" />
-                        <span>View Details</span>
+                        <span>Details</span>
                       </button>
+                      {onCancelOne && (
+                        <button
+                          type="button"
+                          disabled={busy || !elig.eligible}
+                          onClick={() => setConfirmAction({ type: 'single_cancel', order: ho })}
+                          title={
+                            elig.eligible
+                              ? 'Cancel Draft (Keep Cancelled Record)'
+                              : elig.reason || 'Cannot cancel this record'
+                          }
+                          className="flex-1 min-h-[38px] rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 px-3 py-1.5 text-xs font-extrabold inline-flex items-center justify-center gap-1.5 disabled:opacity-35 disabled:cursor-not-allowed"
+                          aria-label={`Cancel held order #${ho.orderNumber}`}
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                          <span>Cancel Draft</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={busy || !elig.eligible}
@@ -597,10 +621,16 @@ export const HeldOrdersManager: React.FC<HeldOrdersManagerProps> = ({
       {confirmAction && (
         <div className="fixed inset-0 z-[85] flex items-center justify-center bg-slate-950/75 p-4">
           <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden">
-            <div className="bg-red-600 text-white px-5 py-4 flex items-center gap-2.5">
+            <div
+              className={`px-5 py-4 flex items-center gap-2.5 text-white ${
+                confirmAction.type === 'single_cancel' ? 'bg-amber-600' : 'bg-red-600'
+              }`}
+            >
               <AlertTriangle className="h-5 w-5 shrink-0" />
               <h4 className="font-display text-base font-extrabold">
-                {confirmAction.type === 'single'
+                {confirmAction.type === 'single_cancel'
+                  ? `Cancel Held Draft #${confirmAction.order.orderNumber}`
+                  : confirmAction.type === 'single'
                   ? `Delete Held Order #${confirmAction.order.orderNumber}`
                   : confirmAction.type === 'selected'
                   ? `Delete ${confirmAction.orders.length} Selected Held Orders`
@@ -609,14 +639,18 @@ export const HeldOrdersManager: React.FC<HeldOrdersManagerProps> = ({
             </div>
             <div className="p-5 space-y-3 text-sm text-slate-700">
               <p className="font-bold text-[#0D1729]">
-                {confirmAction.type === 'single'
+                {confirmAction.type === 'single_cancel'
+                  ? 'Cancel this held draft and move it to Cancelled Orders?'
+                  : confirmAction.type === 'single'
                   ? 'Are you sure you want to delete this held order?'
                   : confirmAction.type === 'selected'
                   ? `Are you sure you want to permanently delete ${confirmAction.orders.length} selected held order draft(s)?`
                   : `Are you sure you want to permanently delete all ${confirmAction.orders.length} eligible unpaid, unsubmitted held order drafts?`}
               </p>
               <p className="text-xs text-slate-500">
-                This permanently removes the unsubmitted draft(s) from Firestore and records the deletion in the audit trail. Confirmed orders, kitchen tickets, and paid transactions will never be deleted.
+                {confirmAction.type === 'single_cancel'
+                  ? 'This keeps the cancelled order record in the audit trail (excluded from revenue and kitchen display) and releases any draft-only table reservation.'
+                  : 'This permanently removes the unsubmitted draft(s) from Firestore and records the deletion in the audit trail. Confirmed orders, kitchen tickets, and paid transactions will never be deleted.'}
               </p>
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
                 <button
@@ -625,15 +659,23 @@ export const HeldOrdersManager: React.FC<HeldOrdersManagerProps> = ({
                   onClick={() => setConfirmAction(null)}
                   className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
                 >
-                  Cancel
+                  Back
                 </button>
                 <button
                   type="button"
                   disabled={busy}
                   onClick={runConfirmDelete}
-                  className="rounded-xl bg-red-600 hover:bg-red-700 text-white px-4 py-2 text-xs font-extrabold disabled:opacity-50"
+                  className={`rounded-xl text-white px-4 py-2 text-xs font-extrabold disabled:opacity-50 ${
+                    confirmAction.type === 'single_cancel'
+                      ? 'bg-amber-600 hover:bg-amber-700'
+                      : 'bg-red-600 hover:bg-red-700'
+                  }`}
                 >
-                  {busy ? 'Deleting...' : 'Confirm Permanent Delete'}
+                  {busy
+                    ? 'Processing...'
+                    : confirmAction.type === 'single_cancel'
+                    ? 'Confirm Cancel Draft'
+                    : 'Confirm Permanent Delete'}
                 </button>
               </div>
             </div>

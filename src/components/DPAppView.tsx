@@ -58,7 +58,7 @@ function getDeliveryTimings(
   const elapsedMins = Math.max(0, Math.floor((nowMs - createdMs) / 60_000));
 
   const kitchenReady = order
-    ? ['ready', 'out_for_delivery', 'collected', 'completed'].includes(order.status)
+    ? ['ready', 'out_for_delivery', 'collected', 'served', 'completed'].includes(order.status)
     : false;
 
   const kitchenLabel = !order

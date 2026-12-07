@@ -250,6 +250,18 @@ export const FinancialPrintReport: React.FC<FinancialPrintReportProps> = ({ snap
                       highlight: true,
                     },
                     {
+                      label: 'Collected Payments (Confirmed Tenders)',
+                      cat: 'Cash Flow',
+                      val: formatAUD(metrics.collectedPayments),
+                      note: 'Settled Cash, EFTPOS, Card, Online & Marketplace',
+                    },
+                    {
+                      label: 'Unpaid / Open Order Balances',
+                      cat: 'Receivables',
+                      val: formatAUD(metrics.unpaidOrdersBalance),
+                      note: `${metrics.unpaidOrdersCount} unpaid or partially paid order(s)`,
+                    },
+                    {
                       label: 'Less: Operating Expenses',
                       cat: 'Expenses',
                       val: formatAUD(-metrics.operatingExpenses),

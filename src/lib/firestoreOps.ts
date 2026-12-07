@@ -315,11 +315,27 @@ export async function createOrderAtomic(params: {
 
   if (params.orderType === 'dine_in' && params.tableId && !params.held) {
     try {
-      const tableSnap = await getDoc(doc(db, 'tables', params.tableId));
-      const tableActiveSessionId = tableSnap.exists()
-        ? (tableSnap.data().activeSessionId as string | undefined)
-        : undefined;
-      const candidateSessionId = resolvedSessionId || tableActiveSessionId;
+      let candidateSessionId = resolvedSessionId;
+      if (params.environment !== 'test' && !candidateSessionId) {
+        const tableSnap = await getDoc(doc(db, 'tables', params.tableId));
+        candidateSessionId = tableSnap.exists()
+          ? (tableSnap.data().activeSessionId as string | undefined)
+          : undefined;
+      }
+      if (params.environment === 'test' && !candidateSessionId) {
+        const testSessSnap = await getDocs(
+          query(
+            collection(db, 'table_sessions'),
+            where('environment', '==', 'test'),
+            where('tableId', '==', params.tableId),
+            limit(5)
+          )
+        );
+        const openTestSess = testSessSnap.docs.find((d) => d.data().status !== 'closed');
+        if (openTestSess) {
+          candidateSessionId = openTestSess.id;
+        }
+      }
       if (candidateSessionId) {
         const sessSnap = await getDoc(doc(db, 'table_sessions', candidateSessionId));
         if (
@@ -367,7 +383,7 @@ export async function createOrderAtomic(params: {
         : params.source === 'table_qr' && params.tableId
         ? 'Table QR Auto-Allocation'
         : undefined,
-    allocatedAt: params.orderType === 'dine_in' && params.tableId ? nowIso : undefined,
+    allocatedAt: params.orderType === 'dine_in' && params.tableId ? serverTimestamp() : undefined,
     customerUid: params.customerUid || auth.currentUser?.uid || undefined,
     customerName: safeCustomerName,
     customerPhone: safeCustomerPhone,
@@ -534,8 +550,8 @@ export async function createOrderAtomic(params: {
     );
   }
 
-  // Mark table occupied if dine-in table attached by staff
-  if (params.tableId && isStaff && !params.held) {
+  // Mark table occupied if dine-in table attached by staff (never mutate shared tables doc in Test environment)
+  if (params.tableId && isStaff && !params.held && params.environment !== 'test') {
     batch.update(
       doc(db, 'tables', params.tableId),
       cleanPayload({
@@ -554,6 +570,8 @@ export async function createOrderAtomic(params: {
       doc(db, 'notifications', generateId('notif')),
       cleanPayload({
         targetRole: 'kitchen',
+        orderId,
+        environment: params.environment,
         title: `New ${params.source.toUpperCase()} Order #${orderNumber}`.slice(0, 140),
         message: `${params.items.length} item(s) · ${
           params.orderType === 'dine_in'
@@ -576,6 +594,8 @@ export async function createOrderAtomic(params: {
       doc(db, 'notifications', generateId('notif')),
       cleanPayload({
         targetRole: 'cashier',
+        orderId,
+        environment: params.environment,
         title: `Table Allocation Required — #${orderNumber}`.slice(0, 140),
         message: `${safeCustomerName || 'Website Guest'} placed a dine-in order ($${totals.total.toFixed(2)}) without a table number. Assign a table in POS or Orders.`.slice(0, 400),
         type: 'task',
@@ -608,6 +628,677 @@ export async function createOrderAtomic(params: {
   return { orderId, orderNumber, total: totals.total, tableSessionId: resolvedSessionId };
 }
 
+async function verifyProductionOnlineStripePayment(params: {
+  environment: AppEnvironment;
+  method: PaymentMethod;
+  reference?: string;
+  stripeSessionVerified?: boolean;
+}): Promise<void> {
+  if (params.environment !== 'production' || params.method !== 'online_stripe') {
+    return;
+  }
+  if (params.stripeSessionVerified) {
+    return;
+  }
+  const refStr = (params.reference || '').trim();
+  if (!/^cs_[A-Za-z0-9_]{8,128}$/.test(refStr)) {
+    throw new Error(
+      'Production online card payments require a verified Stripe Checkout session ID (cs_...). Use EFTPOS or Card for in-person terminal payments.'
+    );
+  }
+  if (typeof fetch !== 'function') {
+    throw new Error('Unable to verify Stripe Checkout session in this runtime.');
+  }
+  const resp = await fetch('/api/payments/stripe/verify-session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId: refStr }),
+  });
+  const data = (await resp.json().catch(() => null)) as {
+    configured?: boolean;
+    verified?: boolean;
+    paymentStatus?: string;
+    error?: string;
+    message?: string;
+  } | null;
+
+  if (!resp.ok || !data?.configured || !data?.verified || data?.paymentStatus !== 'paid') {
+    throw new Error(
+      data?.error ||
+        data?.message ||
+        'Stripe payment session could not be verified. Confirm payment before recording.'
+    );
+  }
+}
+
+async function dismissSettledOrderNotifications(
+  settledOrderIds: string[],
+  settledOrderNumbers: string[]
+): Promise<void> {
+  if (settledOrderIds.length === 0 && settledOrderNumbers.length === 0) return;
+  try {
+    const notifQ = query(
+      collection(db, 'notifications'),
+      where('read', '==', false),
+      limit(40)
+    );
+    const notifSnap = await getDocs(notifQ);
+    const idSet = new Set(settledOrderIds);
+    const numTokens = settledOrderNumbers.filter(Boolean).map((n) => `#${n}`);
+    const toClear = notifSnap.docs.filter((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const title = String(data.title || '');
+      const msg = String(data.message || '');
+      const matchesOrder =
+        (typeof data.orderId === 'string' && idSet.has(data.orderId)) ||
+        numTokens.some((tok) => title.includes(tok) || msg.includes(tok));
+      if (!matchesOrder) return false;
+      return (
+        data.type === 'task' ||
+        /unpaid|payment|allocation|table/i.test(`${title} ${msg}`)
+      );
+    });
+    if (toClear.length > 0) {
+      const clearBatch = writeBatch(db);
+      for (const nDoc of toClear) {
+        clearBatch.update(nDoc.ref, { read: true });
+      }
+      await clearBatch.commit();
+    }
+  } catch {
+    // Non-blocking notification cleanup
+  }
+}
+
+export interface PaymentTenderInput {
+  method: PaymentMethod;
+  amount: number;
+  cashReceived?: number;
+  reference?: string;
+  stripeSessionVerified?: boolean;
+}
+
+async function executeAtomicPaymentSettlement(params: {
+  orders: Order[];
+  tenders: PaymentTenderInput[];
+  actor: UserAccount;
+  idempotencyKey?: string;
+  table?: DiningTable | null;
+  activeSessionId?: string | null;
+  defaultReference?: string;
+  singleOrderCompatKey?: boolean;
+}): Promise<{ totalApplied: number; remainingAfter: number; settledOrderIds: string[]; settledOrderNumbers: string[] }> {
+  const { orders, tenders, actor, table, activeSessionId, defaultReference, singleOrderCompatKey } = params;
+  if (orders.length === 0) {
+    throw new Error('No orders specified for payment.');
+  }
+  if (tenders.length === 0) {
+    throw new Error('Enter at least one payment tender.');
+  }
+
+  const fbUser = auth.currentUser;
+  if (!fbUser) {
+    throw new Error('Your sign-in session expired. Please sign in with Google again.');
+  }
+
+  const normalizedTenders = tenders.map((t) => ({
+    ...t,
+    amount: roundMoney(t.amount),
+  }));
+  for (const t of normalizedTenders) {
+    if (!Number.isFinite(t.amount) || t.amount <= 0) {
+      throw new Error('Payment amount must be greater than $0.00');
+    }
+  }
+
+  const totalAttempt = roundMoney(normalizedTenders.reduce((s, t) => s + t.amount, 0));
+  if (totalAttempt <= 0) {
+    throw new Error('Enter a payment amount greater than $0.00.');
+  }
+
+  const env: AppEnvironment = orders[0]?.environment === 'test' ? 'test' : 'production';
+
+  // Enforce Stripe Checkout verification for production online_stripe tenders before opening transaction
+  for (const t of normalizedTenders) {
+    await verifyProductionOnlineStripePayment({
+      environment: env,
+      method: t.method,
+      reference: t.reference || defaultReference,
+      stripeSessionVerified: t.stripeSessionVerified,
+    });
+  }
+
+  const rawIdem = (params.idempotencyKey || '').trim();
+  const idemBase = (rawIdem || generateId('payidem')).slice(0, 96);
+  const actorUid = fbUser.uid || actor.uid;
+  const normalizedRole = String(actor.role || '').trim().toLowerCase();
+  const isBootstrappedOwner =
+    Boolean(fbUser.emailVerified) &&
+    fbUser.email?.toLowerCase() === BOOTSTRAPPED_OWNER_EMAIL.toLowerCase();
+  const isStaffActor =
+    isBootstrappedOwner ||
+    ['owner', 'admin', 'administrator', 'manager', 'cashier', 'accounts'].includes(normalizedRole);
+  const actorName = (actor.displayName || actor.email || 'Staff').trim().slice(0, 120) || 'Staff';
+  const nowIso = new Date().toISOString();
+
+  // Pre-query open cash shift outside transaction if any tender is cash
+  let preShiftId: string | null = null;
+  if (normalizedTenders.some((t) => t.method === 'cash')) {
+    try {
+      const shiftQ = query(
+        collection(db, 'cash_register_shifts'),
+        where('environment', '==', env),
+        where('status', '==', 'open'),
+        limit(1)
+      );
+      const shiftSnap = await getDocs(shiftQ);
+      if (!shiftSnap.empty) {
+        preShiftId = shiftSnap.docs[0].id;
+      }
+    } catch {
+      preShiftId = null;
+    }
+  }
+
+  // Pre-query active session if table is provided without an explicit sessionId
+  let preQueriedSessId: string | null = activeSessionId || null;
+  if (!preQueriedSessId && table) {
+    const orderSess = orders.find((o) => o.tableSessionId)?.tableSessionId;
+    if (orderSess) {
+      preQueriedSessId = orderSess;
+    } else if (env !== 'test' && table.activeSessionId) {
+      preQueriedSessId = table.activeSessionId;
+    } else {
+      try {
+        const sessQ = query(
+          collection(db, 'table_sessions'),
+          where('environment', '==', env),
+          where('tableId', '==', table.id),
+          limit(5)
+        );
+        const sessSnap = await getDocs(sessQ);
+        const openSess = sessSnap.docs.find((d) => d.data().status !== 'closed');
+        if (openSess) preQueriedSessId = openSess.id;
+      } catch {
+        preQueriedSessId = null;
+      }
+    }
+  }
+
+  // Build deterministic payment IDs for every (tenderIndex, order) candidate
+  const candidatePaymentRefs = new Map<string, ReturnType<typeof doc>>();
+  const getSliceIds = (pIdx: number, orderId: string) => {
+    const sliceIdem =
+      singleOrderCompatKey && orders.length === 1 && normalizedTenders.length === 1
+        ? idemBase.slice(0, 128)
+        : `${idemBase}_${pIdx}_${orderId}`.slice(0, 128);
+    const sanitized = sliceIdem.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 118);
+    const paymentId = rawIdem || !singleOrderCompatKey ? `pay_${sanitized}` : generateId('pay');
+    return { sliceIdem, paymentId };
+  };
+
+  for (let pIdx = 0; pIdx < normalizedTenders.length; pIdx++) {
+    for (const ord of orders) {
+      const { paymentId } = getSliceIds(pIdx, ord.id);
+      if (!candidatePaymentRefs.has(paymentId)) {
+        candidatePaymentRefs.set(paymentId, doc(db, 'payments', paymentId));
+      }
+    }
+  }
+
+  let currentStepOp: OperationType = OperationType.WRITE;
+  let currentStepPath = `orders/${orders[0].id}`;
+  let plannedWrites: Array<{ collection: string; docId: string; operation: 'create' | 'update'; keys: string[] }> = [];
+  let totalApplied = 0;
+  let remainingAfter = 0;
+  const settledOrderIds: string[] = [];
+  const settledOrderNumbers: string[] = [];
+
+  const isBusinessValidationError = (err: unknown): boolean =>
+    err instanceof Error &&
+    (err.message.includes('paid in full') ||
+      err.message.includes('exceeds remaining') ||
+      err.message.includes('exceeds the unpaid balance') ||
+      err.message.includes('Cannot record payment') ||
+      err.message.includes('held draft') ||
+      err.message.includes('could not be found') ||
+      err.message.includes('Enter a payment amount') ||
+      err.message.includes('greater than $0.00') ||
+      err.message.includes('Stripe'));
+
+  try {
+    await runTransaction(db, async (tx) => {
+      // Phase 1: ALL Firestore reads BEFORE any writes
+      const orderRefs = orders.map((o) => doc(db, 'orders', o.id));
+      const candidateEntries = Array.from(candidatePaymentRefs.entries());
+      const [orderSnaps, paymentSnaps] = await Promise.all([
+        Promise.all(orderRefs.map((ref) => tx.get(ref))),
+        Promise.all(candidateEntries.map(([, ref]) => tx.get(ref))),
+      ]);
+
+      const paymentSnapMap = new Map<string, (typeof paymentSnaps)[number]>();
+      candidateEntries.forEach(([id], idx) => {
+        paymentSnapMap.set(id, paymentSnaps[idx]);
+      });
+
+      const resolvedSessId =
+        preQueriedSessId ||
+        orderSnaps
+          .map((s) => (s.exists() ? (s.data().tableSessionId as string | undefined) : undefined))
+          .find(Boolean) ||
+        null;
+      const targetTableId =
+        table?.id ||
+        orderSnaps
+          .map((s) => (s.exists() ? (s.data().tableId as string | undefined) : undefined))
+          .find(Boolean) ||
+        null;
+
+      const sessRef = resolvedSessId ? doc(db, 'table_sessions', resolvedSessId) : null;
+      const tableRef = targetTableId && env !== 'test' ? doc(db, 'tables', targetTableId) : null;
+      const shiftRef = preShiftId ? doc(db, 'cash_register_shifts', preShiftId) : null;
+
+      const [sessSnap, tableSnap, shiftSnap] = await Promise.all([
+        sessRef ? tx.get(sessRef) : Promise.resolve(null),
+        tableRef ? tx.get(tableRef) : Promise.resolve(null),
+        shiftRef ? tx.get(shiftRef) : Promise.resolve(null),
+      ]);
+
+      // Phase 2: In-memory validation & allocation
+      const liveOrders: Array<{
+        id: string;
+        ref: ReturnType<typeof doc>;
+        data: Order;
+        liveTotal: number;
+        livePaid: number;
+        remaining: number;
+        appliedHere: number;
+        notes: string[];
+      }> = [];
+
+      for (let i = 0; i < orderSnaps.length; i++) {
+        const snap = orderSnaps[i];
+        const fallbackOrder = orders[i];
+        if (!snap.exists()) {
+          throw new Error(`Order #${fallbackOrder.orderNumber} could not be found.`);
+        }
+        const liveData = snap.data() as Order;
+        if (liveData.held) {
+          throw new Error('Submit this held draft order before recording payment.');
+        }
+        if (['cancelled', 'rejected', 'refunded'].includes(liveData.status)) {
+          if (orders.length === 1) {
+            throw new Error(`Cannot record payment for a ${liveData.status} order.`);
+          }
+          continue;
+        }
+        const liveTotal = roundMoney(Math.max(0, Number(liveData.total ?? 0)));
+        const livePaid = roundMoney(Math.max(0, Number(liveData.paidAmount ?? 0)));
+        const remaining = roundMoney(Math.max(0, liveTotal - livePaid));
+        liveOrders.push({
+          id: snap.id,
+          ref: snap.ref,
+          data: liveData,
+          liveTotal,
+          livePaid,
+          remaining,
+          appliedHere: 0,
+          notes: [],
+        });
+      }
+
+      const unpaidQueue = liveOrders.filter((o) => o.remaining > 0.01);
+      const totalOutstanding = roundMoney(unpaidQueue.reduce((s, o) => s + o.remaining, 0));
+
+      // Check idempotency BEFORE failing on already-paid orders if same idempotencyKey already wrote payments
+      const preExistingMatches = candidateEntries.filter(([, ], idx) => paymentSnaps[idx].exists());
+      if (rawIdem && preExistingMatches.length > 0 && totalOutstanding <= 0.01) {
+        totalApplied = 0;
+        remainingAfter = 0;
+        return;
+      }
+
+      if (totalOutstanding <= 0.01) {
+        if (orders.length === 1) {
+          throw new Error(`Order #${orders[0].orderNumber} is already paid in full.`);
+        }
+        throw new Error('All orders on this table are already paid in full (including any prepaid website orders).');
+      }
+
+      if (totalAttempt > roundMoney(totalOutstanding + 0.05)) {
+        throw new Error(
+          orders.length === 1
+            ? `Payment amount ($${totalAttempt.toFixed(2)}) exceeds remaining balance ($${totalOutstanding.toFixed(2)}).`
+            : `Payment total ($${totalAttempt.toFixed(2)}) exceeds the unpaid balance ($${totalOutstanding.toFixed(2)}). Prepaid orders are excluded automatically.`
+        );
+      }
+
+      const txWrites: Array<{
+        collection: string;
+        docId: string;
+        operation: 'create' | 'update';
+        ref: ReturnType<typeof doc>;
+        payload: Record<string, unknown>;
+      }> = [];
+
+      let cashDelta = 0;
+      let runApplied = 0;
+      const paymentDescriptions: string[] = [];
+
+      for (let pIdx = 0; pIdx < normalizedTenders.length; pIdx++) {
+        const tender = normalizedTenders[pIdx];
+        let payLeft = tender.amount;
+        if (payLeft <= 0) continue;
+
+        for (const entry of unpaidQueue) {
+          if (payLeft <= 0.005) break;
+          if (entry.remaining <= 0.005) continue;
+
+          const slice = roundMoney(Math.min(payLeft, entry.remaining));
+          const { sliceIdem, paymentId } = getSliceIds(pIdx, entry.id);
+          const existingPaySnap = paymentSnapMap.get(paymentId);
+          if (existingPaySnap?.exists()) {
+            // Idempotent replay of this exact slice: subtract without writing again
+            entry.remaining = roundMoney(Math.max(0, entry.remaining - slice));
+            payLeft = roundMoney(Math.max(0, payLeft - slice));
+            continue;
+          }
+
+          const changeGiven =
+            tender.method === 'cash' && tender.cashReceived != null
+              ? roundMoney(Math.max(0, tender.cashReceived - slice))
+              : 0;
+          const refText = (tender.reference || defaultReference || '').trim().slice(0, 120);
+          const orderNum = entry.data.orderNumber || 'ORDER';
+
+          txWrites.push({
+            collection: 'payments',
+            docId: paymentId,
+            operation: 'create',
+            ref: candidatePaymentRefs.get(paymentId) ?? doc(db, 'payments', paymentId),
+            payload: cleanPayload({
+              orderId: entry.id,
+              orderNumber: orderNum,
+              environment: entry.data.environment === 'test' ? 'test' : 'production',
+              method: tender.method,
+              amount: slice,
+              cashReceived: tender.method === 'cash' ? tender.cashReceived : undefined,
+              changeGiven: tender.method === 'cash' ? changeGiven : undefined,
+              reference: refText || undefined,
+              status: 'confirmed',
+              idempotencyKey: sliceIdem,
+              recordedByUid: actorUid,
+              recordedByName: actorName,
+              createdAt: serverTimestamp(),
+            }),
+          });
+
+          if (tender.method === 'cash') {
+            cashDelta = roundMoney(cashDelta + slice);
+          }
+
+          entry.appliedHere = roundMoney(entry.appliedHere + slice);
+          entry.remaining = roundMoney(Math.max(0, entry.remaining - slice));
+          payLeft = roundMoney(Math.max(0, payLeft - slice));
+          runApplied = roundMoney(runApplied + slice);
+          const noteTxt = `${tender.method.toUpperCase()} $${slice.toFixed(2)}${refText ? ` (Ref: ${refText})` : ''}`.slice(0, 240);
+          entry.notes.push(noteTxt);
+          paymentDescriptions.push(`#${orderNum} ${noteTxt}`);
+        }
+      }
+
+      if (txWrites.length === 0) {
+        totalApplied = 0;
+        remainingAfter = roundMoney(liveOrders.reduce((s, o) => s + o.remaining, 0));
+        return;
+      }
+
+      for (const entry of unpaidQueue) {
+        if (entry.appliedHere <= 0) continue;
+        const newPaidAmount = roundMoney(entry.livePaid + entry.appliedHere);
+        const newPaymentStatus =
+          newPaidAmount >= roundMoney(entry.liveTotal - 0.01) ? 'paid' : 'partially_paid';
+
+        if (newPaymentStatus === 'paid') {
+          settledOrderIds.push(entry.id);
+          if (entry.data.orderNumber) settledOrderNumbers.push(entry.data.orderNumber);
+        }
+
+        const nextHistory = [
+          ...(Array.isArray(entry.data.statusHistory) ? entry.data.statusHistory : []).slice(-24),
+          ...entry.notes.map((n) => ({
+            status: `payment:${newPaymentStatus}`,
+            at: nowIso,
+            by: actorName,
+            note: n,
+          })),
+        ].slice(-100);
+
+        txWrites.push({
+          collection: 'orders',
+          docId: entry.id,
+          operation: 'update',
+          ref: entry.ref,
+          payload: cleanPayload({
+            paidAmount: newPaidAmount,
+            paymentStatus: newPaymentStatus,
+            refundedAmount:
+              entry.data.refundedAmount == null || Number.isNaN(Number(entry.data.refundedAmount))
+                ? 0
+                : undefined,
+            discountAmount:
+              entry.data.discountAmount == null || Number.isNaN(Number(entry.data.discountAmount))
+                ? 0
+                : undefined,
+            deliveryFee:
+              entry.data.deliveryFee == null || Number.isNaN(Number(entry.data.deliveryFee))
+                ? 0
+                : undefined,
+            gstAmount:
+              entry.data.gstAmount == null || Number.isNaN(Number(entry.data.gstAmount))
+                ? 0
+                : undefined,
+            statusHistory: nextHistory,
+            updatedAt: serverTimestamp(),
+          }),
+        });
+      }
+
+      const nextRemainingAfter = roundMoney(liveOrders.reduce((s, o) => s + o.remaining, 0));
+
+      // Keep table session active while dining (awaiting_payment if partial balance, open if paid in full — never auto-closed on payment)
+      if (isStaffActor && table && sessSnap && sessSnap.exists() && sessSnap.data().status !== 'closed') {
+        const curSessStatus = String(sessSnap.data().status || 'open');
+        const nextSessStatus = nextRemainingAfter > 0.01 ? 'awaiting_payment' : 'open';
+        if (curSessStatus !== nextSessStatus) {
+          txWrites.push({
+            collection: 'table_sessions',
+            docId: sessSnap.id,
+            operation: 'update',
+            ref: sessSnap.ref,
+            payload: {
+              status: nextSessStatus,
+              updatedAt: serverTimestamp(),
+            },
+          });
+        }
+      }
+
+      // Sync shared Production table occupancy status cleanly (never release table on payment; never touch Test mode tables)
+      if (isStaffActor && table && env !== 'test' && tableSnap && tableSnap.exists()) {
+        const curTableStatus = String(tableSnap.data().status || '');
+        if (nextRemainingAfter > 0.01 && curTableStatus === 'occupied') {
+          txWrites.push({
+            collection: 'tables',
+            docId: tableSnap.id,
+            operation: 'update',
+            ref: tableSnap.ref,
+            payload: {
+              status: 'awaiting_payment',
+              updatedAt: serverTimestamp(),
+            },
+          });
+        } else if (nextRemainingAfter <= 0.01 && curTableStatus === 'awaiting_payment') {
+          txWrites.push({
+            collection: 'tables',
+            docId: tableSnap.id,
+            operation: 'update',
+            ref: tableSnap.ref,
+            payload: {
+              status: 'occupied',
+              updatedAt: serverTimestamp(),
+            },
+          });
+        }
+      }
+
+      // Atomically update open cash register shift inside the same transaction for cash tenders
+      if (isStaffActor && cashDelta > 0 && shiftSnap && shiftSnap.exists() && shiftSnap.data().status === 'open') {
+        const sData = shiftSnap.data();
+        const nextCashSales = roundMoney(Number(sData.cashSales ?? 0) + cashDelta);
+        const expected = roundMoney(
+          Number(sData.openingBalance ?? 0) +
+            nextCashSales -
+            Number(sData.cashRefunds ?? 0) -
+            Number(sData.cashExpenses ?? 0) -
+            Number(sData.cashDeposits ?? 0)
+        );
+        txWrites.push({
+          collection: 'cash_register_shifts',
+          docId: shiftSnap.id,
+          operation: 'update',
+          ref: shiftSnap.ref,
+          payload: {
+            cashSales: nextCashSales,
+            expectedClosing: expected,
+            updatedAt: serverTimestamp(),
+          },
+        });
+      }
+
+      // Atomically write audit trail for staff payments
+      if (isStaffActor) {
+        const auditId = generateId('audit');
+        txWrites.push({
+          collection: 'audit_logs',
+          docId: auditId,
+          operation: 'create',
+          ref: doc(db, 'audit_logs', auditId),
+          payload: cleanPayload({
+            actorUid,
+            actorEmail: actor.email ? String(actor.email).trim().slice(0, 200) : undefined,
+            actorRole: normalizedRole || 'staff',
+            action: 'PAYMENT_RECORDED',
+            resourceType: 'payments',
+            resourceId: txWrites[0]?.docId || orders[0].id,
+            details: `Recorded $${runApplied.toFixed(2)} AUD (${paymentDescriptions.join('; ')})`.slice(0, 480),
+            environment: env,
+            createdAt: serverTimestamp(),
+          }),
+        });
+      }
+
+      plannedWrites = txWrites.map((w) => ({
+        collection: w.collection,
+        docId: w.docId,
+        operation: w.operation,
+        keys: Object.keys(w.payload),
+      }));
+
+      // Phase 3: Execute ALL writes together
+      for (const w of txWrites) {
+        currentStepOp = w.operation === 'create' ? OperationType.CREATE : OperationType.UPDATE;
+        currentStepPath = `${w.collection}/${w.docId}`;
+        if (w.operation === 'create') {
+          tx.set(w.ref, w.payload);
+        } else {
+          tx.update(w.ref, w.payload);
+        }
+      }
+
+      totalApplied = runApplied;
+      remainingAfter = nextRemainingAfter;
+    });
+  } catch (error) {
+    if (isBusinessValidationError(error)) {
+      throw error;
+    }
+
+    const firebaseCode =
+      error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+        ? (error as { code: string }).code
+        : null;
+
+    // Secure developer diagnostics (no PII or raw tokens exposed in UI)
+    let roleDiag: Record<string, unknown> = { actorRole: normalizedRole, isBootstrappedOwner };
+    try {
+      const [uSnap, aSnap, oSnap] = await Promise.all([
+        getDoc(doc(db, 'users', fbUser.uid)),
+        getDoc(doc(db, 'admins', fbUser.uid)),
+        getDoc(doc(db, 'orders', orders[0].id)),
+      ]);
+      const od = oSnap.exists() ? (oSnap.data() as Record<string, unknown>) : null;
+      roleDiag = {
+        ...roleDiag,
+        userDocExists: uSnap.exists(),
+        userDocRole: uSnap.exists() ? (uSnap.data() as Record<string, unknown>).role ?? null : null,
+        userDocStatus: uSnap.exists() ? (uSnap.data() as Record<string, unknown>).status ?? null : null,
+        adminDocExists: aSnap.exists(),
+        emailVerified: Boolean(fbUser.emailVerified),
+        firstOrderDiag: od
+          ? {
+              orderId: orders[0].id,
+              status: od.status ?? null,
+              paymentStatus: od.paymentStatus ?? null,
+              held: od.held ?? false,
+              environment: od.environment ?? null,
+              source: od.source ?? null,
+              orderType: od.orderType ?? null,
+              total: od.total ?? null,
+              paidAmount: od.paidAmount ?? null,
+              tableId: od.tableId ?? null,
+              tableSessionId: od.tableSessionId ?? null,
+            }
+          : { exists: false },
+      };
+    } catch {
+      // Ignore secondary diagnostic read failures
+    }
+
+    console.error('[executeAtomicPaymentSettlement] Failed:', {
+      firebaseCode,
+      errorName: error instanceof Error ? error.name : null,
+      errorMessage: error instanceof Error ? error.message : String(error),
+      currentStepOp,
+      currentStepPath,
+      roleDiag,
+      plannedWrites,
+    });
+    handleFirestoreError(error, currentStepOp, currentStepPath);
+  }
+
+  if (settledOrderIds.length > 0) {
+    await dismissSettledOrderNotifications(settledOrderIds, settledOrderNumbers);
+  }
+
+  return { totalApplied, remainingAfter, settledOrderIds, settledOrderNumbers };
+}
+
+export async function recordOrderPaymentsAtomic(params: {
+  order: Order;
+  tenders: PaymentTenderInput[];
+  actor: UserAccount;
+  idempotencyKey?: string;
+}): Promise<{ totalApplied: number; remainingAfter: number }> {
+  const res = await executeAtomicPaymentSettlement({
+    orders: [params.order],
+    tenders: params.tenders,
+    actor: params.actor,
+    idempotencyKey: params.idempotencyKey,
+  });
+  return { totalApplied: res.totalApplied, remainingAfter: res.remainingAfter };
+}
+
 export async function recordOrderPayment(params: {
   order: Order;
   method: PaymentMethod;
@@ -616,116 +1307,22 @@ export async function recordOrderPayment(params: {
   reference?: string;
   actor: UserAccount;
   idempotencyKey?: string;
+  stripeSessionVerified?: boolean;
 }): Promise<void> {
-  const idemKey = params.idempotencyKey ?? generateId('payidem');
-  const payAmount = roundMoney(params.amount);
-  if (payAmount <= 0) throw new Error('Payment amount must be greater than $0.00');
-
-  const paymentId = generateId('pay');
-  const changeGiven =
-    params.method === 'cash' && params.cashReceived != null
-      ? roundMoney(Math.max(0, params.cashReceived - payAmount))
-      : 0;
-
-  const newPaidAmount = roundMoney((params.order.paidAmount ?? 0) + payAmount);
-  const newPaymentStatus = newPaidAmount >= roundMoney(params.order.total - 0.01)
-    ? 'paid'
-    : 'partially_paid';
-
-  const actorUid = auth.currentUser?.uid || params.actor.uid;
-  const actorName = (params.actor.displayName || params.actor.email || 'Staff').trim().slice(0, 120) || 'Staff';
-  const nowIso = new Date().toISOString();
-  const nextHistory = [
-    ...(Array.isArray(params.order.statusHistory) ? params.order.statusHistory : []).slice(-24),
-    {
-      status: `payment:${newPaymentStatus}`,
-      at: nowIso,
-      by: actorName,
-      note: `${params.method.toUpperCase()} $${payAmount.toFixed(2)}${params.reference ? ` (Ref: ${params.reference})` : ''}`.slice(0, 240),
-    },
-  ];
-
-  const batch = writeBatch(db);
-  batch.set(
-    doc(db, 'payments', paymentId),
-    cleanPayload({
-      orderId: params.order.id,
-      orderNumber: params.order.orderNumber,
-      environment: params.order.environment,
-      method: params.method,
-      amount: payAmount,
-      cashReceived: params.method === 'cash' ? params.cashReceived : undefined,
-      changeGiven: params.method === 'cash' ? changeGiven : undefined,
-      reference: params.reference ? String(params.reference).trim().slice(0, 120) : undefined,
-      status: 'confirmed',
-      idempotencyKey: idemKey,
-      recordedByUid: actorUid,
-      recordedByName: actorName,
-      createdAt: serverTimestamp(),
-    })
-  );
-
-  batch.update(
-    doc(db, 'orders', params.order.id),
-    cleanPayload({
-      paidAmount: newPaidAmount,
-      paymentStatus: newPaymentStatus,
-      refundedAmount: params.order.refundedAmount === undefined ? 0 : undefined,
-      discountAmount: params.order.discountAmount === undefined ? 0 : undefined,
-      deliveryFee: params.order.deliveryFee === undefined ? 0 : undefined,
-      gstAmount: params.order.gstAmount === undefined ? 0 : undefined,
-      statusHistory: nextHistory,
-      updatedAt: serverTimestamp(),
-    })
-  );
-
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `payments/${paymentId}`);
-  }
-
-  // Update open cash register shift if cash payment
-  if (params.method === 'cash') {
-    try {
-      const shiftQ = query(
-        collection(db, 'cash_register_shifts'),
-        where('environment', '==', params.order.environment),
-        where('status', '==', 'open'),
-        limit(1)
-      );
-      const shiftSnap = await getDocs(shiftQ);
-      if (!shiftSnap.empty) {
-        const shiftDoc = shiftSnap.docs[0];
-        const sData = shiftDoc.data();
-        const nextCashSales = roundMoney(Number(sData.cashSales ?? 0) + payAmount);
-        const expected = roundMoney(
-          Number(sData.openingBalance ?? 0) +
-            nextCashSales -
-            Number(sData.cashRefunds ?? 0) -
-            Number(sData.cashExpenses ?? 0) -
-            Number(sData.cashDeposits ?? 0)
-        );
-        await updateDoc(doc(db, 'cash_register_shifts', shiftDoc.id), {
-          cashSales: nextCashSales,
-          expectedClosing: expected,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    } catch {
-      // Shift update is non-blocking if user has no open shift
-    }
-  }
-
-  await logAudit({
-    actorUid: params.actor.uid,
-    actorEmail: params.actor.email,
-    actorRole: params.actor.role,
-    action: 'PAYMENT_RECORDED',
-    resourceType: 'payments',
-    resourceId: paymentId,
-    details: `Order #${params.order.orderNumber} paid $${payAmount.toFixed(2)} via ${params.method}`,
-    environment: params.order.environment,
+  await executeAtomicPaymentSettlement({
+    orders: [params.order],
+    tenders: [
+      {
+        method: params.method,
+        amount: params.amount,
+        cashReceived: params.cashReceived,
+        reference: params.reference,
+        stripeSessionVerified: params.stripeSessionVerified,
+      },
+    ],
+    actor: params.actor,
+    idempotencyKey: params.idempotencyKey,
+    singleOrderCompatKey: true,
   });
 }
 
@@ -740,106 +1337,206 @@ export async function issueManagerRefund(params: {
   ingredients?: Ingredient[];
 }): Promise<void> {
   const refundAmt = roundMoney(params.amount);
-  if (refundAmt <= 0 || refundAmt > roundMoney(params.order.paidAmount - params.order.refundedAmount + 0.01)) {
-    throw new Error('Refund amount exceeds remaining paid balance.');
+  if (!Number.isFinite(refundAmt) || refundAmt <= 0) {
+    throw new Error('Refund amount must be greater than $0.00.');
   }
 
   const refundId = generateId('ref');
-  const nextRefunded = roundMoney((params.order.refundedAmount ?? 0) + refundAmt);
-  const isFullRefund = nextRefunded >= roundMoney(params.order.paidAmount - 0.01);
-  const nextPaymentStatus = isFullRefund ? 'refunded' : 'partially_refunded';
-  const nextOrderStatus: OrderStatus = isFullRefund ? 'refunded' : params.order.status;
-
   const actorUid = auth.currentUser?.uid || params.actor.uid;
   const actorName = (params.actor.displayName || params.actor.email || 'Staff').trim().slice(0, 120) || 'Staff';
   const nowIso = new Date().toISOString();
-  const nextHistory = [
-    ...(Array.isArray(params.order.statusHistory) ? params.order.statusHistory : []).slice(-24),
-    {
-      status: nextOrderStatus,
-      at: nowIso,
-      by: actorName,
-      note: `Refund $${refundAmt.toFixed(2)} (${params.method}): ${params.reason}`.slice(0, 240),
-    },
-  ];
+  const orderRef = doc(db, 'orders', params.order.id);
+  const refundRef = doc(db, 'refunds', refundId);
+  let refundedOrderNumber = params.order.orderNumber;
+  let refundedEnv: AppEnvironment = params.order.environment === 'test' ? 'test' : 'production';
 
-  const batch = writeBatch(db);
-  batch.set(
-    doc(db, 'refunds', refundId),
-    cleanPayload({
-      orderId: params.order.id,
-      orderNumber: params.order.orderNumber,
-      environment: params.order.environment,
-      amount: refundAmt,
-      method: params.method ? String(params.method).slice(0, 40) : undefined,
-      reason: params.reason.slice(0, 280),
-      approvedByUid: actorUid,
-      approvedByName: actorName,
-      createdAt: serverTimestamp(),
-    })
-  );
+  try {
+    await runTransaction(db, async (tx) => {
+      const orderSnap = await tx.get(orderRef);
+      if (!orderSnap.exists()) {
+        throw new Error(`Order #${params.order.orderNumber} could not be found.`);
+      }
+      const liveOrder = orderSnap.data() as Order;
+      refundedOrderNumber = liveOrder.orderNumber || params.order.orderNumber;
+      refundedEnv = liveOrder.environment === 'test' ? 'test' : 'production';
 
-  batch.update(
-    doc(db, 'orders', params.order.id),
-    cleanPayload({
-      refundedAmount: nextRefunded,
-      paymentStatus: nextPaymentStatus,
-      status: nextOrderStatus,
-      statusHistory: nextHistory,
-      updatedAt: serverTimestamp(),
-    })
-  );
+      const livePaid = roundMoney(Math.max(0, Number(liveOrder.paidAmount ?? 0)));
+      const liveRefunded = roundMoney(Math.max(0, Number(liveOrder.refundedAmount ?? 0)));
+      const remainingRefundable = roundMoney(Math.max(0, livePaid - liveRefunded));
+      if (refundAmt > roundMoney(remainingRefundable + 0.01)) {
+        throw new Error(
+          `Refund amount ($${refundAmt.toFixed(2)}) exceeds remaining paid balance ($${remainingRefundable.toFixed(2)}).`
+        );
+      }
 
-  // Restore inventory if requested and previously deducted
-  if (params.restoreInventory && params.order.inventoryDeducted && params.recipes && params.ingredients) {
-    for (const item of params.order.items) {
-      const recipe = params.recipes.find((r) => r.productId === item.productId);
-      if (!recipe) continue;
-      for (const line of recipe.ingredients) {
-        const ing = params.ingredients.find((i) => i.id === line.ingredientId);
-        if (!ing) continue;
-        const restoreQty = roundMoney(line.quantity * item.quantity);
-        const safeUnitCost = Math.max(0, Number(ing.unitCost) || 0);
-        batch.update(doc(db, 'ingredients', ing.id), {
-          currentStock: roundMoney(Number(ing.currentStock || 0) + restoreQty),
+      // Read live ingredients BEFORE any writes when restoring production inventory
+      const restorePlan: Array<{
+        ingId: string;
+        ingName: string;
+        restoreQty: number;
+        unitCost: number;
+        liveStock: number;
+      }> = [];
+      if (
+        params.restoreInventory &&
+        liveOrder.inventoryDeducted &&
+        params.recipes &&
+        params.ingredients
+      ) {
+        const totalsByIng = new Map<string, { ing: Ingredient; qty: number }>();
+        for (const item of liveOrder.items || []) {
+          const recipe = params.recipes.find((r) => r.productId === item.productId);
+          if (!recipe) continue;
+          for (const line of recipe.ingredients) {
+            const ing = params.ingredients.find((i) => i.id === line.ingredientId);
+            if (!ing) continue;
+            const prev = totalsByIng.get(ing.id);
+            totalsByIng.set(ing.id, { ing, qty: (prev?.qty ?? 0) + line.quantity * item.quantity });
+          }
+        }
+        const ingSnaps = await Promise.all(
+          Array.from(totalsByIng.values()).map(({ ing }) => tx.get(doc(db, 'ingredients', ing.id)))
+        );
+        let idx = 0;
+        for (const { ing, qty } of totalsByIng.values()) {
+          const snap = ingSnaps[idx++];
+          const liveStock = snap.exists()
+            ? Number(snap.data().currentStock ?? ing.currentStock ?? 0)
+            : Number(ing.currentStock ?? 0);
+          restorePlan.push({
+            ingId: ing.id,
+            ingName: String(ing.name || 'Ingredient').slice(0, 120),
+            restoreQty: roundMoney(qty),
+            unitCost: Math.max(0, Number(ing.unitCost) || 0),
+            liveStock,
+          });
+        }
+      }
+
+      const nextRefunded = roundMoney(liveRefunded + refundAmt);
+      const isFullRefund = nextRefunded >= roundMoney(livePaid - 0.01);
+      const nextPaymentStatus = isFullRefund ? 'refunded' : 'partially_refunded';
+      const nextOrderStatus: OrderStatus = isFullRefund ? 'refunded' : liveOrder.status;
+
+      const nextHistory = [
+        ...(Array.isArray(liveOrder.statusHistory) ? liveOrder.statusHistory : []).slice(-24),
+        {
+          status: nextOrderStatus,
+          at: nowIso,
+          by: actorName,
+          note: `Refund $${refundAmt.toFixed(2)} (${params.method}): ${params.reason}`.slice(0, 240),
+        },
+      ];
+
+      tx.set(
+        refundRef,
+        cleanPayload({
+          orderId: params.order.id,
+          orderNumber: refundedOrderNumber,
+          environment: refundedEnv,
+          amount: refundAmt,
+          method: params.method ? String(params.method).slice(0, 40) : undefined,
+          reason: params.reason.slice(0, 280),
+          approvedByUid: actorUid,
+          approvedByName: actorName,
+          createdAt: serverTimestamp(),
+        })
+      );
+
+      tx.update(
+        orderRef,
+        cleanPayload({
+          refundedAmount: nextRefunded,
+          paymentStatus: nextPaymentStatus,
+          status: nextOrderStatus,
+          statusHistory: nextHistory,
           updatedAt: serverTimestamp(),
-        });
-        batch.set(
+        })
+      );
+
+      for (const item of restorePlan) {
+        // Test environment refunds NEVER mutate production ingredient stock
+        if (refundedEnv !== 'test') {
+          tx.update(doc(db, 'ingredients', item.ingId), {
+            currentStock: roundMoney(item.liveStock + item.restoreQty),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        tx.set(
           doc(db, 'inventory_transactions', generateId('invtx')),
           cleanPayload({
-            ingredientId: ing.id,
-            ingredientName: String(ing.name || 'Ingredient').slice(0, 120),
+            ingredientId: item.ingId,
+            ingredientName: item.ingName,
             type: 'refund_restore',
-            quantityDelta: restoreQty,
-            unitCost: safeUnitCost,
-            totalCost: roundMoney(restoreQty * safeUnitCost),
+            quantityDelta: item.restoreQty,
+            unitCost: item.unitCost,
+            totalCost: roundMoney(item.restoreQty * item.unitCost),
             orderId: params.order.id,
-            reason: `Refund restore for Order #${params.order.orderNumber}`.slice(0, 280),
+            reason: `Refund restore for Order #${refundedOrderNumber}`.slice(0, 280),
             performedByUid: actorUid,
             performedByName: actorName,
-            environment: params.order.environment,
+            environment: refundedEnv,
             createdAt: serverTimestamp(),
           })
         );
       }
-    }
-  }
-
-  try {
-    await batch.commit();
+    });
   } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('exceeds remaining') ||
+        error.message.includes('could not be found'))
+    ) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.WRITE, `refunds/${refundId}`);
   }
 
+  // Update open cash shift if cash refund
+  if (params.method.trim().toLowerCase() === 'cash') {
+    try {
+      const shiftQ = query(
+        collection(db, 'cash_register_shifts'),
+        where('environment', '==', refundedEnv),
+        where('status', '==', 'open'),
+        limit(1)
+      );
+      const shiftSnap = await getDocs(shiftQ);
+      if (!shiftSnap.empty) {
+        const shiftRef = doc(db, 'cash_register_shifts', shiftSnap.docs[0].id);
+        await runTransaction(db, async (tx) => {
+          const liveShift = await tx.get(shiftRef);
+          if (!liveShift.exists() || liveShift.data().status !== 'open') return;
+          const sData = liveShift.data();
+          const nextCashRefunds = roundMoney(Number(sData.cashRefunds ?? 0) + refundAmt);
+          const expected = roundMoney(
+            Number(sData.openingBalance ?? 0) +
+              Number(sData.cashSales ?? 0) -
+              nextCashRefunds -
+              Number(sData.cashExpenses ?? 0) -
+              Number(sData.cashDeposits ?? 0)
+          );
+          tx.update(shiftRef, {
+            cashRefunds: nextCashRefunds,
+            expectedClosing: expected,
+            updatedAt: serverTimestamp(),
+          });
+        });
+      }
+    } catch {
+      // Shift update is non-blocking
+    }
+  }
+
   await logAudit({
-    actorUid: params.actor.uid,
+    actorUid,
     actorEmail: params.actor.email,
     actorRole: params.actor.role,
     action: 'REFUND_APPROVED',
     resourceType: 'refunds',
     resourceId: refundId,
-    details: `Approved $${refundAmt.toFixed(2)} refund for Order #${params.order.orderNumber}: ${params.reason}`,
-    environment: params.order.environment,
+    details: `Approved $${refundAmt.toFixed(2)} refund for Order #${refundedOrderNumber}: ${params.reason}`,
+    environment: refundedEnv,
   });
 }
 
@@ -886,22 +1583,28 @@ export async function updateOrderStatusSynced(params: {
       status: nextStatus,
       statusHistory: nextHistory,
       inventoryDeducted: shouldDeductInventory ? true : order.inventoryDeducted,
-      discountAmount: order.discountAmount === undefined ? 0 : undefined,
-      deliveryFee: order.deliveryFee === undefined ? 0 : undefined,
-      gstAmount: order.gstAmount === undefined ? 0 : undefined,
-      paidAmount: order.paidAmount === undefined ? 0 : undefined,
-      refundedAmount: order.refundedAmount === undefined ? 0 : undefined,
+      discountAmount:
+        order.discountAmount == null || Number.isNaN(Number(order.discountAmount)) ? 0 : undefined,
+      deliveryFee:
+        order.deliveryFee == null || Number.isNaN(Number(order.deliveryFee)) ? 0 : undefined,
+      gstAmount:
+        order.gstAmount == null || Number.isNaN(Number(order.gstAmount)) ? 0 : undefined,
+      paidAmount:
+        order.paidAmount == null || Number.isNaN(Number(order.paidAmount)) ? 0 : undefined,
+      refundedAmount:
+        order.refundedAmount == null || Number.isNaN(Number(order.refundedAmount)) ? 0 : undefined,
       updatedAt: serverTimestamp(),
     })
   );
 
   // Sync Kitchen Ticket if it exists
-  const kdsStatusMap: Record<OrderStatus, 'new' | 'accepted' | 'preparing' | 'ready' | 'completed' | 'cancelled'> = {
+  const kdsStatusMap: Record<OrderStatus, KitchenTicket['status']> = {
     new: 'new',
     accepted: 'accepted',
     preparing: 'preparing',
     ready: 'ready',
     collected: 'completed',
+    served: 'completed',
     out_for_delivery: 'completed',
     completed: 'completed',
     rejected: 'cancelled',
@@ -943,10 +1646,13 @@ export async function updateOrderStatusSynced(params: {
     for (const { ing, qty } of totalsByIng.values()) {
       const deductQty = roundMoney(qty);
       const safeUnitCost = Math.max(0, Number(ing.unitCost) || 0);
-      batch.update(doc(db, 'ingredients', ing.id), {
-        currentStock: roundMoney(Number(ing.currentStock || 0) - deductQty),
-        updatedAt: serverTimestamp(),
-      });
+      // Test orders NEVER mutate production ingredient stock
+      if (order.environment !== 'test') {
+        batch.update(doc(db, 'ingredients', ing.id), {
+          currentStock: roundMoney(Number(ing.currentStock || 0) - deductQty),
+          updatedAt: serverTimestamp(),
+        });
+      }
       batch.set(
         doc(db, 'inventory_transactions', generateId('invtx')),
         cleanPayload({
@@ -976,6 +1682,197 @@ export async function updateOrderStatusSynced(params: {
   }
 
   return { deductedCount };
+}
+
+/**
+ * Atomically recalls a Ready / Served / Completed Kitchen Display ticket back to `preparing`.
+ * Resets item-level `completed: false`, clears ready/completed timestamps on KDS ticket,
+ * synchronises `orders` and `kitchen_tickets`, preserves payments, table info, and `inventoryDeducted`,
+ * rejects cancelled/refunded/rejected orders, and records `KDS_ORDER_RECALLED` audit log.
+ */
+export async function recallKitchenOrderAtomic(params: {
+  order: Order;
+  actor: UserAccount;
+  reason?: string;
+}): Promise<void> {
+  const { order, actor, reason } = params;
+  const fbUser = auth.currentUser;
+  if (!fbUser) {
+    throw new Error('Your sign-in session expired. Please sign in with Google again.');
+  }
+
+  const normalizedRole = String(actor?.role || '').trim().toLowerCase();
+  const normalizedStatus = String(actor?.status || '').trim().toLowerCase();
+  const isBootstrappedOwner =
+    Boolean(fbUser.emailVerified) &&
+    fbUser.email?.toLowerCase() === BOOTSTRAPPED_OWNER_EMAIL.toLowerCase();
+  const allowedRoles = new Set(['owner', 'admin', 'administrator', 'manager', 'cashier', 'kitchen']);
+  if (!isBootstrappedOwner && (normalizedStatus !== 'active' || !allowedRoles.has(normalizedRole))) {
+    throw new Error('Only authorised kitchen or POS staff can recall completed tickets.');
+  }
+
+  const actorUid = fbUser.uid || actor.uid;
+  const actorName =
+    (actor?.displayName || fbUser.displayName || actor?.email || fbUser.email || 'Kitchen')
+      .trim()
+      .slice(0, 120) || 'Kitchen';
+  const nowIso = new Date().toISOString();
+  const orderRef = doc(db, 'orders', order.id);
+  const kdsRef = doc(db, 'kitchen_tickets', `kds_${order.id}`);
+  let recalledOrderNumber = order.orderNumber;
+  let recalledEnv: AppEnvironment = order.environment === 'test' ? 'test' : 'production';
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const [orderSnap, kdsSnap] = await Promise.all([tx.get(orderRef), tx.get(kdsRef)]);
+      if (!orderSnap.exists()) {
+        throw new Error(`Order #${order.orderNumber} no longer exists.`);
+      }
+
+      const liveOrder = orderSnap.data() as Order;
+      recalledOrderNumber = liveOrder.orderNumber || order.orderNumber;
+      recalledEnv = liveOrder.environment === 'test' ? 'test' : 'production';
+
+      if (liveOrder.held) {
+        throw new Error(`Held draft #${recalledOrderNumber} cannot be recalled in KDS.`);
+      }
+      if (['cancelled', 'refunded', 'rejected'].includes(liveOrder.status)) {
+        throw new Error(`Cancelled, refunded, or rejected order #${recalledOrderNumber} cannot be recalled.`);
+      }
+
+      const resetOrderItems = (Array.isArray(liveOrder.items) ? liveOrder.items : []).map((item) =>
+        cleanPayload({
+          ...(item as unknown as Record<string, unknown>),
+          completed: false,
+        })
+      );
+
+      const nextHistory = [
+        ...(Array.isArray(liveOrder.statusHistory) ? liveOrder.statusHistory : []).slice(-24),
+        {
+          status: 'preparing',
+          at: nowIso,
+          by: actorName,
+          note: (reason?.trim()
+            ? `KDS recalled to preparing: ${reason.trim()}`
+            : 'KDS recalled ticket back to preparing (items reset)'
+          ).slice(0, 240),
+        },
+      ];
+
+      tx.update(
+        orderRef,
+        cleanPayload({
+          status: 'preparing',
+          items: resetOrderItems,
+          statusHistory: nextHistory,
+          discountAmount:
+            liveOrder.discountAmount == null || Number.isNaN(Number(liveOrder.discountAmount))
+              ? 0
+              : undefined,
+          deliveryFee:
+            liveOrder.deliveryFee == null || Number.isNaN(Number(liveOrder.deliveryFee))
+              ? 0
+              : undefined,
+          gstAmount:
+            liveOrder.gstAmount == null || Number.isNaN(Number(liveOrder.gstAmount))
+              ? 0
+              : undefined,
+          paidAmount:
+            liveOrder.paidAmount == null || Number.isNaN(Number(liveOrder.paidAmount))
+              ? 0
+              : undefined,
+          refundedAmount:
+            liveOrder.refundedAmount == null || Number.isNaN(Number(liveOrder.refundedAmount))
+              ? 0
+              : undefined,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      if (kdsSnap.exists()) {
+        const liveKds = kdsSnap.data() as KitchenTicket;
+        const resetKdsItems = (Array.isArray(liveKds.items) && liveKds.items.length > 0
+          ? liveKds.items
+          : liveOrder.items || []
+        ).map((item) =>
+          cleanPayload({
+            ...(item as unknown as Record<string, unknown>),
+            completed: false,
+          })
+        );
+        tx.update(kdsRef, {
+          status: 'preparing',
+          items: resetKdsItems,
+          readyAt: deleteField(),
+          completedAt: deleteField(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('cannot be recalled') || error.message.includes('no longer exists'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
+  }
+
+  await logAudit({
+    actorUid,
+    actorEmail: actor.email,
+    actorRole: normalizedRole || 'kitchen',
+    action: 'KDS_ORDER_RECALLED',
+    resourceType: 'orders',
+    resourceId: order.id,
+    details: `Recalled KDS ticket #${recalledOrderNumber} back to preparing${reason ? `: ${reason}` : ''}`,
+    environment: recalledEnv,
+  });
+}
+
+/**
+ * Atomically toggles an individual line item's `completed` state on both `orders` and `kitchen_tickets`.
+ */
+export async function syncKitchenItemCompleted(params: {
+  order: Order;
+  lineId: string;
+}): Promise<void> {
+  const { order, lineId } = params;
+  const orderRef = doc(db, 'orders', order.id);
+  const kdsRef = doc(db, 'kitchen_tickets', `kds_${order.id}`);
+
+  const nextItems = order.items.map((item) =>
+    cleanPayload({
+      ...(item as unknown as Record<string, unknown>),
+      completed: item.lineId === lineId ? !item.completed : Boolean(item.completed),
+    })
+  );
+
+  const batch = writeBatch(db);
+  batch.update(orderRef, {
+    items: nextItems,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    const kdsSnap = await getDoc(kdsRef);
+    if (kdsSnap.exists()) {
+      batch.update(kdsRef, {
+        items: nextItems,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch {
+    // Non-blocking if KDS ticket does not exist
+  }
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
+  }
 }
 
 // ============================================================================
@@ -1107,11 +2004,36 @@ export async function allocateTableToOrderAtomic(params: {
       return { idempotentSessionId: liveOrder.tableSessionId, writeOps: [] };
     }
 
+    // Pre-resolve open session for test mode safely via collection query before tx/batch reads
+    let preResolvedTestSessionId = '';
+    if ((order.environment === 'test') && targetTable.id) {
+      try {
+        const tsSnap = await getDocs(
+          query(
+            collection(db, 'table_sessions'),
+            where('environment', '==', 'test'),
+            where('tableId', '==', targetTable.id),
+            limit(10)
+          )
+        );
+        const openTestSess = tsSnap.docs.find((d) => (d.data() as TableSession).status !== 'closed');
+        if (openTestSess) {
+          preResolvedTestSessionId = openTestSess.id;
+        }
+      } catch {
+        // Ignore query error and rely on tx read
+      }
+    }
+
     // Read target active session + previous table/session (if reassigning) BEFORE any writes
     let activeSessionSnap: Awaited<ReturnType<typeof getDoc>> | null = null;
-    if (liveTable.activeSessionId) {
-      currentStepPath = `table_sessions/${liveTable.activeSessionId}`;
-      const candidateSnap = await readDoc(doc(db, 'table_sessions', liveTable.activeSessionId));
+    const candidateTargetSessId =
+      orderEnv === 'test'
+        ? preResolvedTestSessionId || ''
+        : liveTable.activeSessionId || '';
+    if (candidateTargetSessId) {
+      currentStepPath = `table_sessions/${candidateTargetSessId}`;
+      const candidateSnap = await readDoc(doc(db, 'table_sessions', candidateTargetSessId));
       if (
         candidateSnap.exists() &&
         (candidateSnap.data() as TableSession).status !== 'closed' &&
@@ -1124,7 +2046,9 @@ export async function allocateTableToOrderAtomic(params: {
     let prevTableSnap: Awaited<ReturnType<typeof getDoc>> | null = null;
     let prevSessionSnap: Awaited<ReturnType<typeof getDoc>> | null = null;
     if (liveOrder.tableId && liveOrder.tableId !== targetTable.id) {
-      prevTableSnap = await readDoc(doc(db, 'tables', liveOrder.tableId));
+      if (orderEnv !== 'test') {
+        prevTableSnap = await readDoc(doc(db, 'tables', liveOrder.tableId));
+      }
       if (liveOrder.tableSessionId) {
         const pSess = await readDoc(doc(db, 'table_sessions', liveOrder.tableSessionId));
         if (pSess.exists() && (pSess.data() as TableSession).status !== 'closed') {
@@ -1156,10 +2080,13 @@ export async function allocateTableToOrderAtomic(params: {
     };
 
     const hasLiveTableOrder = Boolean(String(liveTable.currentOrderId || '').trim());
+    // Test allocations derive table occupancy strictly from test sessions/orders so production tables are never conflated
     const isTableOccupied =
-      Boolean(activeSessionSnap) ||
-      existingActiveOrderIds.length > 0 ||
-      ((liveTable.status === 'occupied' || liveTable.status === 'awaiting_payment') && hasLiveTableOrder);
+      orderEnv === 'test'
+        ? Boolean(activeSessionSnap) || existingActiveOrderIds.length > 0
+        : Boolean(activeSessionSnap) ||
+          existingActiveOrderIds.length > 0 ||
+          ((liveTable.status === 'occupied' || liveTable.status === 'awaiting_payment') && hasLiveTableOrder);
 
     if (isTableOccupied && !mergeIntoOccupiedConfirmed && liveOrder.tableId !== targetTable.id) {
       throw new Error(
@@ -1267,7 +2194,7 @@ export async function allocateTableToOrderAtomic(params: {
             updatedAt: serverTimestamp(),
           },
         });
-        if (prevTableSnap && prevTableSnap.exists()) {
+        if (orderEnv !== 'test' && prevTableSnap && prevTableSnap.exists()) {
           writeOps.push({
             collection: 'tables',
             docId: prevTableSnap.id,
@@ -1315,7 +2242,7 @@ export async function allocateTableToOrderAtomic(params: {
       allocationStatus: 'assigned',
       allocatedByUid: actorUid,
       allocatedByName: actorName,
-      allocatedAt: nowIso,
+      allocatedAt: serverTimestamp(),
       previousTableId: liveOrder.tableId || undefined,
       previousTableNumber: liveOrder.tableNumber ? String(liveOrder.tableNumber).slice(0, 32) : undefined,
       tableTransferHistory: transferHistory.length > 0 ? transferHistory : undefined,
@@ -1352,28 +2279,31 @@ export async function allocateTableToOrderAtomic(params: {
       });
     }
 
-    const hasValidOccupiedTs = Boolean(
-      activeSessionSnap &&
-        liveTable.occupiedAt &&
-        typeof (liveTable.occupiedAt as { toMillis?: unknown }).toMillis === 'function'
-    );
-    const tableUpdatePayload = cleanPayload({
-      status:
-        activeSessionSnap && liveTable.status === 'awaiting_payment'
-          ? 'awaiting_payment'
-          : 'occupied',
-      currentOrderId: order.id,
-      activeSessionId: finalSessionId,
-      occupiedAt: hasValidOccupiedTs ? undefined : serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    writeOps.push({
-      collection: 'tables',
-      docId: targetTable.id,
-      operation: 'update',
-      ref: tableRef,
-      payload: tableUpdatePayload,
-    });
+    // Never mutate shared Production `tables/{id}` occupancy from Test environment allocations
+    if (orderEnv !== 'test') {
+      const hasValidOccupiedTs = Boolean(
+        activeSessionSnap &&
+          liveTable.occupiedAt &&
+          typeof (liveTable.occupiedAt as { toMillis?: unknown }).toMillis === 'function'
+      );
+      const tableUpdatePayload = cleanPayload({
+        status:
+          activeSessionSnap && liveTable.status === 'awaiting_payment'
+            ? 'awaiting_payment'
+            : 'occupied',
+        currentOrderId: order.id,
+        activeSessionId: finalSessionId,
+        occupiedAt: hasValidOccupiedTs ? undefined : serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      writeOps.push({
+        collection: 'tables',
+        docId: targetTable.id,
+        operation: 'update',
+        ref: tableRef,
+        payload: tableUpdatePayload,
+      });
+    }
 
     for (const op of writeOps) {
       plannedWrites.push({
@@ -1527,14 +2457,99 @@ export async function allocateTableToOrderAtomic(params: {
         } catch {
           userDocDiag = { readFailed: true };
         }
+        // Per-collection safe permission isolation probes (only runs after BOTH tx + batch fail)
+        const probeResults: Record<string, unknown> = {};
+        const describeTypes = (obj: Record<string, unknown> | null): Record<string, string> | null => {
+          if (!obj) return null;
+          const out: Record<string, string> = {};
+          for (const [k, v] of Object.entries(obj)) {
+            if (v === null) out[k] = 'null';
+            else if (Array.isArray(v)) out[k] = `array(${v.length})`;
+            else if (typeof v === 'object' && 'toMillis' in (v as Record<string, unknown>)) out[k] = 'timestamp';
+            else out[k] = typeof v;
+          }
+          return out;
+        };
+        const runNoopUpdateProbe = async (
+          label: string,
+          ref: ReturnType<typeof doc>
+        ): Promise<void> => {
+          try {
+            await updateDoc(ref, { updatedAt: serverTimestamp() });
+            probeResults[label] = { ok: true };
+          } catch (probeErr) {
+            const pCode =
+              probeErr && typeof probeErr === 'object' && 'code' in probeErr
+                ? String((probeErr as { code?: unknown }).code)
+                : 'unknown';
+            probeResults[label] = {
+              ok: false,
+              code: pCode,
+              message: probeErr instanceof Error ? probeErr.message : String(probeErr),
+            };
+          }
+        };
+
+        let odRefForProbe: Record<string, unknown> | null = null;
+        let tdRefForProbe: Record<string, unknown> | null = null;
+        try {
+          const [oProbeSnap, kProbeSnap, tProbeSnap] = await Promise.all([
+            getDoc(orderRef),
+            getDoc(kdsRef),
+            getDoc(tableRef),
+          ]);
+          odRefForProbe = oProbeSnap.exists() ? (oProbeSnap.data() as Record<string, unknown>) : null;
+          tdRefForProbe = tProbeSnap.exists() ? (tProbeSnap.data() as Record<string, unknown>) : null;
+          await runNoopUpdateProbe(`update:orders/${order.id}`, orderRef);
+          if (kProbeSnap.exists()) {
+            await runNoopUpdateProbe(`update:kitchen_tickets/kds_${order.id}`, kdsRef);
+          }
+          await runNoopUpdateProbe(`update:tables/${targetTable.id}`, tableRef);
+          if (isBootstrappedOwner || ['owner', 'admin', 'administrator'].includes(normalizedRole)) {
+            const probeSessRef = doc(db, 'table_sessions', generateId('tsess_probe'));
+            try {
+              await setDoc(probeSessRef, {
+                environment: 'test',
+                tableId: targetTable.id,
+                tableNumber: String(targetTable.tableNumber).slice(0, 32),
+                status: 'open',
+                orderIds: [order.id],
+                openedAt: nowIso,
+                openedByUid: actorUid,
+                openedByName: actorName,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              probeResults['create:table_sessions_probe'] = { ok: true };
+            } catch (sessErr) {
+              const sCode =
+                sessErr && typeof sessErr === 'object' && 'code' in sessErr
+                  ? String((sessErr as { code?: unknown }).code)
+                  : 'unknown';
+              probeResults['create:table_sessions_probe'] = {
+                ok: false,
+                code: sCode,
+                message: sessErr instanceof Error ? sessErr.message : String(sessErr),
+              };
+            } finally {
+              await deleteDoc(probeSessRef).catch(() => {});
+            }
+          }
+        } catch {
+          probeResults.error = 'Probe orchestration failed';
+        }
+
         console.error('[allocateTableToOrderAtomic] Failed (tx + writeBatch):', {
           txFirebaseCode,
           batchFirebaseCode,
           currentStepPath,
+          probeResults,
           userDocDiag,
           adminDocExists,
           tokenDiag,
           docFieldDiag,
+          orderFieldTypes: describeTypes(odRefForProbe),
+          tableFieldTypes: describeTypes(tdRefForProbe),
           schemaDiag,
           writeTargets: plannedWrites.map((w) => `${w.operation}:${w.collection}/${w.docId}`),
         });
@@ -1552,6 +2567,33 @@ export async function allocateTableToOrderAtomic(params: {
       });
       handleFirestoreError(error, currentStepOp, currentStepPath);
     }
+  }
+
+  // Non-blockingly auto-clear unread "Table Allocation Required" notifications for this order
+  try {
+    const notifQ = query(
+      collection(db, 'notifications'),
+      where('targetRole', '==', 'cashier'),
+      where('read', '==', false),
+      limit(25)
+    );
+    const notifSnap = await getDocs(notifQ);
+    const toClear = notifSnap.docs.filter((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return (
+        data.orderId === order.id ||
+        String(data.title || '').includes(`#${order.orderNumber}`)
+      );
+    });
+    if (toClear.length > 0) {
+      const clearBatch = writeBatch(db);
+      for (const nDoc of toClear) {
+        clearBatch.update(nDoc.ref, { read: true });
+      }
+      await clearBatch.commit();
+    }
+  } catch {
+    // Non-blocking notification dismissal
   }
 
   await logAudit({
@@ -1632,7 +2674,24 @@ export async function addItemsToTableSessionAtomic(params: {
     .join(' | ')
     .slice(0, 300);
 
-  let finalSessionId = existingSession?.id || table.activeSessionId || '';
+  let finalSessionId = existingSession?.id || (environment === 'production' ? table.activeSessionId || '' : '');
+
+  if (environment === 'test' && !finalSessionId) {
+    try {
+      const tsSnap = await getDocs(
+        query(
+          collection(db, 'table_sessions'),
+          where('environment', '==', 'test'),
+          where('tableId', '==', table.id),
+          limit(10)
+        )
+      );
+      const openSess = tsSnap.docs.find((d) => (d.data() as TableSession).status !== 'closed');
+      if (openSess) finalSessionId = openSess.id;
+    } catch {
+      // Fallback to creating new test session
+    }
+  }
 
   try {
     await runTransaction(db, async (tx) => {
@@ -1641,7 +2700,8 @@ export async function addItemsToTableSessionAtomic(params: {
       if (!tableSnap.exists()) throw new Error('Selected table not found.');
       const liveTable = tableSnap.data() as DiningTable;
 
-      const candidateSessId = finalSessionId || liveTable.activeSessionId || '';
+      const candidateSessId =
+        finalSessionId || (environment === 'production' ? liveTable.activeSessionId || '' : '');
       let liveSessionSnap = null;
       if (candidateSessId) {
         const sSnap = await tx.get(doc(db, 'table_sessions', candidateSessId));
@@ -1722,7 +2782,7 @@ export async function addItemsToTableSessionAtomic(params: {
           allocationStatus: 'assigned',
           allocatedByUid: actor.uid,
           allocatedByName: actor.displayName,
-          allocatedAt: nowIso,
+          allocatedAt: serverTimestamp(),
           customerName: customerName?.trim().slice(0, 120) || existingActiveOrders[0]?.customerName || undefined,
           customerPhone: customerPhone?.trim().slice(0, 40) || existingActiveOrders[0]?.customerPhone || undefined,
           customerEmail: customerEmail?.trim().slice(0, 200) || undefined,
@@ -1777,16 +2837,18 @@ export async function addItemsToTableSessionAtomic(params: {
         })
       );
 
-      tx.update(
-        tableRef,
-        cleanPayload({
-          status: 'occupied',
-          currentOrderId: orderId,
-          activeSessionId: finalSessionId,
-          occupiedAt: liveTable.occupiedAt ? undefined : serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
-      );
+      if (environment !== 'test') {
+        tx.update(
+          tableRef,
+          cleanPayload({
+            status: 'occupied',
+            currentOrderId: orderId,
+            activeSessionId: finalSessionId,
+            occupiedAt: liveTable.occupiedAt ? undefined : serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `orders/${orderId}`);
@@ -1816,6 +2878,8 @@ export async function addItemsToTableSessionAtomic(params: {
       doc(db, 'notifications', generateId('notif')),
       cleanPayload({
         targetRole: 'kitchen',
+        orderId,
+        environment,
         title: `Add-On Order #${orderNumber} — Table ${table.tableNumber}`.slice(0, 140),
         message: `${newItems.length} additional item(s) sent to kitchen for Table ${table.tableNumber}`.slice(0, 400),
         type: 'order',
@@ -1874,6 +2938,27 @@ export async function transferTableAtomic(params: {
   }
 
   const nowIso = new Date().toISOString();
+  const transferEnv: AppEnvironment =
+    activeOrders[0]?.environment || activeSession?.environment || 'production';
+
+  let hasOpenTestTargetSession = false;
+  if (transferEnv === 'test') {
+    try {
+      const targetTsSnap = await getDocs(
+        query(
+          collection(db, 'table_sessions'),
+          where('environment', '==', 'test'),
+          where('tableId', '==', targetTable.id),
+          limit(10)
+        )
+      );
+      hasOpenTestTargetSession = targetTsSnap.docs.some(
+        (d) => (d.data() as TableSession).status !== 'closed'
+      );
+    } catch {
+      // ignore
+    }
+  }
 
   try {
     await runTransaction(db, async (tx) => {
@@ -1885,7 +2970,11 @@ export async function transferTableAtomic(params: {
       }
 
       const liveTarget = targetSnap.data() as DiningTable;
-      if (liveTarget.status === 'occupied' || liveTarget.status === 'awaiting_payment') {
+      const targetBusy =
+        transferEnv === 'test'
+          ? hasOpenTestTargetSession
+          : liveTarget.status === 'occupied' || liveTarget.status === 'awaiting_payment';
+      if (targetBusy) {
         throw new Error(
           `Table ${liveTarget.tableNumber} is already occupied. Use Merge Tables to combine two occupied tables.`
         );
@@ -1992,26 +3081,28 @@ export async function transferTableAtomic(params: {
         }
       }
 
-      tx.update(
-        targetRef,
-        cleanPayload({
-          status: sourceSnap.data().status === 'awaiting_payment' ? 'awaiting_payment' : 'occupied',
-          currentOrderId: activeOrders[activeOrders.length - 1]?.id || '',
-          activeSessionId: sessionId || '',
-          occupiedAt: sourceSnap.data().occupiedAt || serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
-      );
+      if (transferEnv !== 'test') {
+        tx.update(
+          targetRef,
+          cleanPayload({
+            status: sourceSnap.data().status === 'awaiting_payment' ? 'awaiting_payment' : 'occupied',
+            currentOrderId: activeOrders[activeOrders.length - 1]?.id || '',
+            activeSessionId: sessionId || '',
+            occupiedAt: sourceSnap.data().occupiedAt || serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        );
 
-      tx.update(sourceRef, {
-        status: markSourceCleaning ? 'requires_cleaning' : 'available',
-        currentOrderId: '',
-        activeSessionId: '',
-        mergedWith: '',
-        mergedTableIds: [],
-        occupiedAt: deleteField(),
-        updatedAt: serverTimestamp(),
-      });
+        tx.update(sourceRef, {
+          status: markSourceCleaning ? 'requires_cleaning' : 'available',
+          currentOrderId: '',
+          activeSessionId: '',
+          mergedWith: '',
+          mergedTableIds: [],
+          occupiedAt: deleteField(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     });
   } catch (error) {
     if (error instanceof Error && error.message.includes('Table ')) throw error;
@@ -2185,25 +3276,27 @@ export async function mergeTablesAtomic(params: {
         }
       }
 
-      tx.update(
-        primaryRef,
-        cleanPayload({
-          status: 'occupied',
-          activeSessionId: pSessId,
-          mergedTableIds,
-          updatedAt: serverTimestamp(),
-        })
-      );
-      tx.update(
-        secondaryRef,
-        cleanPayload({
-          status: 'occupied',
-          mergedWith: primaryTable.id,
-          activeSessionId: pSessId,
-          currentOrderId: '',
-          updatedAt: serverTimestamp(),
-        })
-      );
+      if (environment !== 'test') {
+        tx.update(
+          primaryRef,
+          cleanPayload({
+            status: 'occupied',
+            activeSessionId: pSessId,
+            mergedTableIds,
+            updatedAt: serverTimestamp(),
+          })
+        );
+        tx.update(
+          secondaryRef,
+          cleanPayload({
+            status: 'occupied',
+            mergedWith: primaryTable.id,
+            activeSessionId: pSessId,
+            currentOrderId: '',
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `tables/${primaryTable.id}`);
@@ -2234,80 +3327,32 @@ export async function collectTablePaymentAtomic(params: {
     amount: number;
     cashReceived?: number;
     reference?: string;
+    stripeSessionVerified?: boolean;
   }>;
   actor: UserAccount;
+  idempotencyKey?: string;
+  activeSessionId?: string | null;
 }): Promise<{ totalApplied: number; remainingAfter: number }> {
-  const { table, activeOrders, payments, actor } = params;
+  const { table, activeOrders, payments, actor, idempotencyKey, activeSessionId } = params;
+  const candidateOrders = activeOrders.filter(
+    (o) => !['cancelled', 'rejected', 'refunded'].includes(o.status) && !o.held
+  );
 
-  const unpaidQueue = activeOrders
-    .filter((o) => !['cancelled', 'rejected', 'refunded'].includes(o.status))
-    .map((o) => ({
-      order: o,
-      remaining: roundMoney(Math.max(0, Number(o.total ?? 0) - Number(o.paidAmount ?? 0))),
-    }))
-    .filter((entry) => entry.remaining > 0.01);
-
-  if (unpaidQueue.length === 0) {
+  if (candidateOrders.length === 0) {
     throw new Error('All orders on this table are already paid in full (including any prepaid website orders).');
   }
 
-  const totalOutstanding = roundMoney(unpaidQueue.reduce((s, e) => s + e.remaining, 0));
-  const totalPaymentAttempt = roundMoney(payments.reduce((s, p) => s + roundMoney(p.amount), 0));
+  const res = await executeAtomicPaymentSettlement({
+    orders: candidateOrders,
+    tenders: payments,
+    actor,
+    idempotencyKey,
+    table,
+    activeSessionId,
+    defaultReference: `Table ${table.tableNumber}`,
+  });
 
-  if (totalPaymentAttempt <= 0) {
-    throw new Error('Enter a payment amount greater than $0.00.');
-  }
-
-  if (totalPaymentAttempt > roundMoney(totalOutstanding + 0.05)) {
-    throw new Error(
-      `Payment total ($${totalPaymentAttempt.toFixed(2)}) exceeds the unpaid balance ($${totalOutstanding.toFixed(2)}). Prepaid orders are excluded automatically.`
-    );
-  }
-
-  let totalApplied = 0;
-
-  for (const pay of payments) {
-    let payLeft = roundMoney(pay.amount);
-    if (payLeft <= 0) continue;
-
-    for (const entry of unpaidQueue) {
-      if (payLeft <= 0.005) break;
-      if (entry.remaining <= 0.005) continue;
-
-      const slice = roundMoney(Math.min(payLeft, entry.remaining));
-      await recordOrderPayment({
-        order: {
-          ...entry.order,
-          paidAmount: roundMoney(entry.order.total - entry.remaining),
-        },
-        method: pay.method,
-        amount: slice,
-        cashReceived: pay.method === 'cash' ? pay.cashReceived : undefined,
-        reference: pay.reference || `Table ${table.tableNumber}`,
-        actor,
-      });
-
-      entry.remaining = roundMoney(Math.max(0, entry.remaining - slice));
-      payLeft = roundMoney(Math.max(0, payLeft - slice));
-      totalApplied = roundMoney(totalApplied + slice);
-    }
-  }
-
-  const remainingAfter = roundMoney(unpaidQueue.reduce((s, e) => s + e.remaining, 0));
-
-  // If partially paid or awaiting final settlement, update table status cleanly
-  if (remainingAfter > 0.01 && table.status === 'occupied') {
-    try {
-      await updateDoc(doc(db, 'tables', table.id), {
-        status: 'awaiting_payment',
-        updatedAt: serverTimestamp(),
-      });
-    } catch {
-      // Non-blocking
-    }
-  }
-
-  return { totalApplied, remainingAfter };
+  return { totalApplied: res.totalApplied, remainingAfter: res.remainingAfter };
 }
 
 /**
@@ -2357,6 +3402,8 @@ export async function closeTableSessionAtomic(params: {
   }
 
   const nowIso = new Date().toISOString();
+  const closeEnv: AppEnvironment =
+    activeOrders[0]?.environment || activeSession?.environment || 'production';
 
   try {
     await runTransaction(db, async (tx) => {
@@ -2364,7 +3411,8 @@ export async function closeTableSessionAtomic(params: {
       const tableSnap = await tx.get(tableRef);
       if (!tableSnap.exists()) throw new Error('Table not found.');
 
-      const sessId = activeSession?.id || tableSnap.data().activeSessionId || '';
+      const sessId =
+        activeSession?.id || (closeEnv === 'production' ? tableSnap.data().activeSessionId || '' : '');
       const sessSnap = sessId ? await tx.get(doc(db, 'table_sessions', sessId)) : null;
 
       const orderSnaps = await Promise.all(
@@ -2434,19 +3482,9 @@ export async function closeTableSessionAtomic(params: {
         );
       }
 
-      // Transition primary table & any merged tables to requires_cleaning
-      tx.update(tableRef, {
-        status: 'requires_cleaning',
-        currentOrderId: '',
-        activeSessionId: '',
-        mergedWith: '',
-        mergedTableIds: [],
-        occupiedAt: deleteField(),
-        updatedAt: serverTimestamp(),
-      });
-
-      for (const mt of mergedTables) {
-        tx.update(doc(db, 'tables', mt.id), {
+      // Transition primary table & any merged tables to requires_cleaning ONLY in production mode
+      if (closeEnv !== 'test') {
+        tx.update(tableRef, {
           status: 'requires_cleaning',
           currentOrderId: '',
           activeSessionId: '',
@@ -2455,6 +3493,18 @@ export async function closeTableSessionAtomic(params: {
           occupiedAt: deleteField(),
           updatedAt: serverTimestamp(),
         });
+
+        for (const mt of mergedTables) {
+          tx.update(doc(db, 'tables', mt.id), {
+            status: 'requires_cleaning',
+            currentOrderId: '',
+            activeSessionId: '',
+            mergedWith: '',
+            mergedTableIds: [],
+            occupiedAt: deleteField(),
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
     });
   } catch (error) {
@@ -2836,23 +3886,41 @@ export async function submitResumedOrderAtomic(params: {
 
   if (params.orderType === 'dine_in' && params.tableId) {
     try {
-      const tblSnap = await getDoc(doc(db, 'tables', params.tableId));
-      if (tblSnap.exists()) {
-        const tblData = tblSnap.data() as DiningTable;
-        tableHasValidOccupiedTs = Boolean(
-          tblData.occupiedAt && typeof (tblData.occupiedAt as { toMillis?: unknown }).toMillis === 'function'
+      if (params.environment === 'test') {
+        const tsSnap = await getDocs(
+          query(
+            collection(db, 'table_sessions'),
+            where('environment', '==', 'test'),
+            where('tableId', '==', params.tableId),
+            limit(10)
+          )
         );
-        if (tblData.activeSessionId) {
-          const sessSnap = await getDoc(doc(db, 'table_sessions', tblData.activeSessionId));
-          if (
-            sessSnap.exists() &&
-            sessSnap.data().status !== 'closed' &&
-            sessSnap.data().environment === params.environment
-          ) {
-            resolvedSessionId = sessSnap.id;
-            existingSessionOrderIds = Array.isArray(sessSnap.data().orderIds)
-              ? (sessSnap.data().orderIds as string[])
-              : [];
+        const openTestSess = tsSnap.docs.find((d) => (d.data() as TableSession).status !== 'closed');
+        if (openTestSess) {
+          resolvedSessionId = openTestSess.id;
+          existingSessionOrderIds = Array.isArray(openTestSess.data().orderIds)
+            ? (openTestSess.data().orderIds as string[])
+            : [];
+        }
+      } else {
+        const tblSnap = await getDoc(doc(db, 'tables', params.tableId));
+        if (tblSnap.exists()) {
+          const tblData = tblSnap.data() as DiningTable;
+          tableHasValidOccupiedTs = Boolean(
+            tblData.occupiedAt && typeof (tblData.occupiedAt as { toMillis?: unknown }).toMillis === 'function'
+          );
+          if (tblData.activeSessionId) {
+            const sessSnap = await getDoc(doc(db, 'table_sessions', tblData.activeSessionId));
+            if (
+              sessSnap.exists() &&
+              sessSnap.data().status !== 'closed' &&
+              sessSnap.data().environment === params.environment
+            ) {
+              resolvedSessionId = sessSnap.id;
+              existingSessionOrderIds = Array.isArray(sessSnap.data().orderIds)
+                ? (sessSnap.data().orderIds as string[])
+                : [];
+            }
           }
         }
       }
@@ -2907,7 +3975,7 @@ export async function submitResumedOrderAtomic(params: {
       allocationStatus,
       allocatedByUid: params.orderType === 'dine_in' && params.tableId ? actorUid : deleteField(),
       allocatedByName: params.orderType === 'dine_in' && params.tableId ? actorName : deleteField(),
-      allocatedAt: params.orderType === 'dine_in' && params.tableId ? nowIso : deleteField(),
+      allocatedAt: params.orderType === 'dine_in' && params.tableId ? serverTimestamp() : deleteField(),
       customerName: safeCustomerName ?? deleteField(),
       customerPhone: safeCustomerPhone ?? deleteField(),
       customerEmail: safeCustomerEmail ?? deleteField(),
@@ -2971,16 +4039,18 @@ export async function submitResumedOrderAtomic(params: {
       );
     }
 
-    batch.update(
-      doc(db, 'tables', params.tableId),
-      cleanPayload({
-        status: 'occupied',
-        currentOrderId: params.orderId,
-        activeSessionId: resolvedSessionId,
-        occupiedAt: !tableHasValidOccupiedTs ? serverTimestamp() : undefined,
-        updatedAt: serverTimestamp(),
-      })
-    );
+    if (params.environment !== 'test') {
+      batch.update(
+        doc(db, 'tables', params.tableId),
+        cleanPayload({
+          status: 'occupied',
+          currentOrderId: params.orderId,
+          activeSessionId: resolvedSessionId,
+          occupiedAt: !tableHasValidOccupiedTs ? serverTimestamp() : undefined,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    }
   }
 
   // Write normalized order_items on submission
@@ -3093,6 +4163,8 @@ export async function submitResumedOrderAtomic(params: {
     doc(db, 'notifications', generateId('notif')),
     cleanPayload({
       targetRole: 'kitchen',
+      orderId: params.orderId,
+      environment: params.environment,
       title: `POS Order #${params.orderNumber} Submitted`.slice(0, 140),
       message: `${params.items.length} item(s) · ${
         params.orderType === 'dine_in'
@@ -3215,6 +4287,7 @@ export async function deleteHeldOrderAtomic(params: {
     ? tables.find((t) => t.id === liveOrder.tableId)
     : undefined;
   if (
+    liveOrder.environment !== 'test' &&
     linkedTable &&
     shouldReleaseTableReservationOnDraftDelete({
       deletedOrder: liveOrder,
@@ -3297,6 +4370,143 @@ export async function deleteMultipleHeldOrdersAtomic(params: {
   }
 
   return { deletedIds, deletedNumbers, skipped };
+}
+
+/**
+ * Cancels an unsubmitted, unpaid held draft IN-PLACE (`status: 'cancelled'`, `held: false`)
+ * when staff want to preserve a cancelled audit record instead of permanently deleting the draft.
+ */
+export async function cancelHeldOrderAtomic(params: {
+  order: Order;
+  actor: UserAccount;
+  kitchenTickets?: KitchenTicket[];
+  tables?: DiningTable[];
+  allOrders?: Order[];
+  tableSessions?: TableSession[];
+  reason?: string;
+}): Promise<{ releasedTableNumber?: string }> {
+  const {
+    order,
+    actor,
+    kitchenTickets = [],
+    tables = [],
+    allOrders = [],
+    tableSessions = [],
+    reason,
+  } = params;
+
+  const clientCheck = checkHeldOrderDeletable(order, kitchenTickets);
+  if (!clientCheck.eligible) {
+    throw new Error(clientCheck.reason || 'Only unsubmitted, unpaid held drafts can be cancelled here.');
+  }
+
+  const actorUid = auth.currentUser?.uid || actor.uid;
+  const actorName = (actor.displayName || actor.email || 'Staff').trim().slice(0, 120) || 'Staff';
+  const nowIso = new Date().toISOString();
+  const orderRef = doc(db, 'orders', order.id);
+  const kdsRef = doc(db, 'kitchen_tickets', `kds_${order.id}`);
+
+  let liveOrderSnapshot: Order = order;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const [orderSnap, kdsSnap] = await Promise.all([tx.get(orderRef), tx.get(kdsRef)]);
+      if (!orderSnap.exists()) {
+        throw new Error(`Held order #${order.orderNumber} no longer exists.`);
+      }
+      if (kdsSnap.exists()) {
+        throw new Error(
+          `Order #${order.orderNumber} already has a Kitchen Display ticket and must be cancelled from Orders.`
+        );
+      }
+
+      const live = { id: orderSnap.id, ...(orderSnap.data() as Omit<Order, 'id'>) };
+      const serverCheck = checkHeldOrderDeletable(live, kitchenTickets);
+      if (!serverCheck.eligible) {
+        throw new Error(serverCheck.reason || 'Order state changed and cannot be cancelled as a draft.');
+      }
+      liveOrderSnapshot = live;
+
+      const nextHistory = [
+        ...(Array.isArray(live.statusHistory) ? live.statusHistory : []).slice(-24),
+        {
+          status: 'cancelled' as OrderStatus,
+          at: nowIso,
+          by: actorName,
+          note: (reason?.trim() || 'Held order draft cancelled by staff').slice(0, 240),
+        },
+      ];
+
+      tx.update(
+        orderRef,
+        cleanPayload({
+          status: 'cancelled',
+          held: false,
+          heldStatus: deleteField(),
+          discountAmount: live.discountAmount == null || Number.isNaN(Number(live.discountAmount)) ? 0 : undefined,
+          deliveryFee: live.deliveryFee == null || Number.isNaN(Number(live.deliveryFee)) ? 0 : undefined,
+          gstAmount: live.gstAmount == null || Number.isNaN(Number(live.gstAmount)) ? 0 : undefined,
+          paidAmount: live.paidAmount == null || Number.isNaN(Number(live.paidAmount)) ? 0 : undefined,
+          refundedAmount: live.refundedAmount == null || Number.isNaN(Number(live.refundedAmount)) ? 0 : undefined,
+          statusHistory: nextHistory,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('no longer exists') ||
+        error.message.includes('Kitchen Display') ||
+        error.message.includes('unsubmitted'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
+  }
+
+  let releasedTableNumber: string | undefined;
+  const linkedTable = liveOrderSnapshot.tableId
+    ? tables.find((t) => t.id === liveOrderSnapshot.tableId)
+    : undefined;
+  if (
+    liveOrderSnapshot.environment !== 'test' &&
+    linkedTable &&
+    shouldReleaseTableReservationOnDraftDelete({
+      deletedOrder: liveOrderSnapshot,
+      table: linkedTable,
+      allOrders,
+      tableSessions,
+    })
+  ) {
+    try {
+      await updateDoc(doc(db, 'tables', linkedTable.id), {
+        status: 'available',
+        currentOrderId: '',
+        reservationName: '',
+        reservationTime: '',
+        updatedAt: serverTimestamp(),
+      });
+      releasedTableNumber = linkedTable.tableNumber;
+    } catch {
+      // Non-blocking
+    }
+  }
+
+  await logAudit({
+    actorUid,
+    actorEmail: actor.email,
+    actorRole: actor.role,
+    action: 'HELD_ORDER_CANCELLED',
+    resourceType: 'orders',
+    resourceId: order.id,
+    details: `Cancelled held draft #${liveOrderSnapshot.orderNumber} ($${Number(liveOrderSnapshot.total || 0).toFixed(2)} AUD)${
+      releasedTableNumber ? ` · Released reservation on Table ${releasedTableNumber}` : ''
+    }${reason ? ` · Reason: ${reason}` : ''}`,
+    environment: liveOrderSnapshot.environment,
+  });
+
+  return { releasedTableNumber };
 }
 
 /**

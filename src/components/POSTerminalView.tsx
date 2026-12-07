@@ -54,11 +54,12 @@ import {
 import { db, formatUserFriendlyError } from '../lib/firebase';
 import {
   addItemsToTableSessionAtomic,
+  cancelHeldOrderAtomic,
   createOrderAtomic,
   deleteHeldOrderAtomic,
   deleteMultipleHeldOrdersAtomic,
   markTableCleanedAtomic,
-  recordOrderPayment,
+  recordOrderPaymentsAtomic,
   resumeHeldOrderAtomic,
   submitResumedOrderAtomic,
   updateHeldOrderDraftAtomic,
@@ -799,6 +800,35 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
     }
   };
 
+  const handleCancelHeldOrder = async (order: Order) => {
+    if (!userAccount) return;
+    try {
+      const { releasedTableNumber } = await cancelHeldOrderAtomic({
+        order,
+        actor: userAccount,
+        kitchenTickets,
+        tables,
+        allOrders: orders,
+        tableSessions,
+        reason: 'Cancelled held draft from Held Orders manager',
+      });
+      if (resumedOrderId === order.id) {
+        await resetCart({ discardResumedFromFirestore: false });
+      }
+      addToast(
+        'success',
+        `Held draft #${order.orderNumber} cancelled.${
+          releasedTableNumber ? ` Table ${releasedTableNumber} reservation released.` : ''
+        }`
+      );
+    } catch (err) {
+      addToast(
+        'error',
+        formatUserFriendlyError(err, 'Unable to cancel held order. Please check your permissions.')
+      );
+    }
+  };
+
   const handleDeleteHeldOrder = async (order: Order) => {
     if (!userAccount) return;
     try {
@@ -1284,17 +1314,19 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
         statusHistory: [],
       };
 
-      for (const tender of tendersToProcess) {
-        await recordOrderPayment({
-          order: { ...baseOrderObj, paidAmount: runningPaid },
-          method: tender.method,
-          amount: tender.amount,
-          cashReceived: tender.cashReceived,
-          reference: tender.reference,
+      if (tendersToProcess.length > 0) {
+        const payRes = await recordOrderPaymentsAtomic({
+          order: baseOrderObj,
+          tenders: tendersToProcess.map((tender) => ({
+            method: tender.method,
+            amount: tender.amount,
+            cashReceived: tender.cashReceived,
+            reference: tender.reference,
+          })),
           actor: userAccount,
-          idempotencyKey: `${idempotencyKey}_${tender.id}`,
+          idempotencyKey,
         });
-        runningPaid = roundMoney(runningPaid + tender.amount);
+        runningPaid = payRes.totalApplied;
       }
 
       const finalOrderForReceipt: Order = {
@@ -1468,6 +1500,7 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
           kitchenTickets={kitchenTickets}
           onResume={(ho) => requestResumeOrder(ho, false)}
           onCompleteDirect={(ho) => requestResumeOrder(ho, true)}
+          onCancelOne={handleCancelHeldOrder}
           onDeleteOne={handleDeleteHeldOrder}
           onDeleteMany={handleDeleteManyHeldOrders}
         />
@@ -3151,6 +3184,7 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
           onClose={() => setShowHeldModal(false)}
           onResume={(ho) => requestResumeOrder(ho, false)}
           onCompleteDirect={(ho) => requestResumeOrder(ho, true)}
+          onCancelOne={handleCancelHeldOrder}
           onDeleteOne={handleDeleteHeldOrder}
           onDeleteMany={handleDeleteManyHeldOrders}
         />

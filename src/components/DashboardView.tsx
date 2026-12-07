@@ -113,7 +113,7 @@ export const DashboardView: React.FC = () => {
     const pendingCount = filteredOrders.filter((o) => o.status === 'new' || o.status === 'accepted').length;
     const preparingCount = filteredOrders.filter((o) => o.status === 'preparing').length;
     const readyCount = filteredOrders.filter((o) => o.status === 'ready' || o.status === 'out_for_delivery').length;
-    const completedCount = filteredOrders.filter((o) => o.status === 'completed' || o.status === 'collected').length;
+    const completedCount = filteredOrders.filter((o) => o.status === 'completed' || o.status === 'collected' || o.status === 'served').length;
     const cancelledCount = filteredOrders.filter((o) => o.status === 'cancelled' || o.status === 'rejected').length;
 
     const refundsTotal = roundMoney(

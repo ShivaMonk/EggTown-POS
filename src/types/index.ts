@@ -52,6 +52,7 @@ export type OrderStatus =
   | 'preparing'
   | 'ready'
   | 'collected'
+  | 'served'
   | 'out_for_delivery'
   | 'completed'
   | 'rejected'
@@ -283,7 +284,7 @@ export interface Order {
   allocationStatus?: TableAllocationStatus;
   allocatedByUid?: string;
   allocatedByName?: string;
-  allocatedAt?: string;
+  allocatedAt?: Timestamp | string;
   previousTableId?: string;
   previousTableNumber?: string;
   tableTransferHistory?: TableTransferEntry[];
@@ -426,7 +427,7 @@ export interface KitchenTicket {
   tableNumber?: string;
   tableSessionId?: string;
   allocationStatus?: TableAllocationStatus;
-  status: 'new' | 'accepted' | 'preparing' | 'ready' | 'completed' | 'cancelled';
+  status: 'new' | 'accepted' | 'preparing' | 'ready' | 'served' | 'completed' | 'cancelled';
   items: OrderItem[];
   allergyAlerts?: string;
   estimatedMins?: number;
@@ -641,6 +642,8 @@ export interface NotificationItem {
   id: string;
   targetRole: string;
   targetUid?: string;
+  orderId?: string;
+  environment?: AppEnvironment;
   title: string;
   message: string;
   type: 'order' | 'inventory' | 'shift' | 'integration' | 'task';

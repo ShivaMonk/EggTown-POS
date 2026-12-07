@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
-import { formatAUD, formatBrisbaneDateTime, roundMoney } from '../lib/calculations';
+import { formatAUD, formatBrisbaneDateTime, generateId, roundMoney } from '../lib/calculations';
 import { formatUserFriendlyError } from '../lib/firebase';
 import {
   closeTableSessionAtomic,
@@ -341,6 +341,7 @@ export const TablePaymentModal: React.FC<{
   const [cashReceived, setCashReceived] = useState(() => summary.outstandingBalance.toFixed(2));
   const [reference, setReference] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [payIdemKey, setPayIdemKey] = useState(() => generateId('tblpay'));
 
   const queuedTotal = useMemo(
     () => roundMoney(rows.reduce((s, r) => s + r.amount, 0)),
@@ -370,7 +371,7 @@ export const TablePaymentModal: React.FC<{
   };
 
   const handleConfirmPayment = async () => {
-    if (!userAccount) return;
+    if (!userAccount || submitting) return;
     const tendersToRun: SplitRow[] =
       rows.length > 0
         ? rows
@@ -399,12 +400,17 @@ export const TablePaymentModal: React.FC<{
         activeOrders: summary.activeOrders,
         payments: tendersToRun,
         actor: userAccount,
+        idempotencyKey: payIdemKey,
+        activeSessionId: summary.activeSession?.id,
       });
+      setPayIdemKey(generateId('tblpay'));
       addToast(
         'success',
-        `Recorded ${formatAUD(res.totalApplied)} for Table ${summary.table.tableNumber}. ${
-          res.remainingAfter <= 0.01 ? 'Table paid in full!' : `Remaining: ${formatAUD(res.remainingAfter)}`
-        }`
+        res.totalApplied > 0
+          ? `Recorded ${formatAUD(res.totalApplied)} for Table ${summary.table.tableNumber}. ${
+              res.remainingAfter <= 0.01 ? 'Table paid in full!' : `Remaining: ${formatAUD(res.remainingAfter)}`
+            }`
+          : `Payment already recorded for Table ${summary.table.tableNumber}.`
       );
       onPaid?.();
       onClose();

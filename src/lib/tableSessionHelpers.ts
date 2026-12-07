@@ -257,7 +257,7 @@ export function computeTableLiveSummary(params: {
   const allKitchenResolved =
     activeOrders.length === 0 ||
     activeOrders.every((o) =>
-      ['ready', 'collected', 'completed', 'cancelled', 'rejected', 'refunded'].includes(o.status)
+      ['ready', 'collected', 'served', 'completed', 'cancelled', 'rejected', 'refunded'].includes(o.status)
     );
   const hasUnservedItems = activeOrders.some((o) =>
     ['new', 'accepted', 'preparing'].includes(o.status)
@@ -274,7 +274,7 @@ export function computeTableLiveSummary(params: {
       activeOrders.length > 0 &&
       allKitchenResolved &&
       outstandingBalance > 0.01 &&
-      activeOrders.every((o) => ['collected', 'completed'].includes(o.status))
+      activeOrders.every((o) => ['collected', 'served', 'completed'].includes(o.status))
     ) {
       effectiveStatus = 'awaiting_payment';
     } else {
@@ -403,6 +403,7 @@ export function formatKitchenStatusLabel(status: string): string {
     case 'ready':
       return 'Ready';
     case 'collected':
+    case 'served':
       return 'Served';
     case 'completed':
       return 'Completed';

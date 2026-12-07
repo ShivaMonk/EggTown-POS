@@ -10,7 +10,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "lint:rules": "eslint DRAFT_firestore.rules firestore.rules"
+    "lint:rules": "eslint firestore.rules",
+    "test": "tsx firestore.rules.test.ts",
+    "test:rules": "tsx firestore.rules.test.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

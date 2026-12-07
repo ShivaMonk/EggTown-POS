@@ -301,6 +301,19 @@ export function ReportsView() {
     const grossProfit = roundMoney(netRevenue - estimatedIngredientCost - wastageCost);
     const netOperatingProfit = roundMoney(grossProfit - operatingExpenses);
     const netGstPayable = roundMoney(gstCollected - expenseGstCredits);
+    const collectedPayments = roundMoney(
+      filteredPayments.reduce((s, p) => s + (p.amount || 0), 0)
+    );
+    const unpaidActiveOrders = validOrders.filter(
+      (o) => Math.max(0, roundMoney((o.total || 0) - (o.paidAmount || 0))) > 0.01
+    );
+    const unpaidOrdersCount = unpaidActiveOrders.length;
+    const unpaidOrdersBalance = roundMoney(
+      unpaidActiveOrders.reduce(
+        (s, o) => s + Math.max(0, (o.total || 0) - (o.paidAmount || 0)),
+        0
+      )
+    );
     const profitMarginPct = netRevenue > 0 ? roundMoney((netOperatingProfit / netRevenue) * 100) : null;
     const missingIngredientCosts = totalItemsSold > 0 && itemsWithCost < totalItemsSold;
     const missingOperatingExpenses = filteredExpenses.length === 0;
@@ -395,6 +408,9 @@ export function ReportsView() {
       netRevenue,
       grossProfit,
       netOperatingProfit,
+      collectedPayments,
+      unpaidOrdersCount,
+      unpaidOrdersBalance,
       profitMarginPct,
       missingIngredientCosts,
       missingOperatingExpenses,
@@ -1041,6 +1057,49 @@ export function ReportsView() {
                 : 'N/A'}{' '}
               · OpEx {formatAUD(metrics.operatingExpenses)}
             </p>
+          </div>
+        </div>
+
+        {/* Sales Revenue vs Collected Payments vs Unpaid Balances */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="bg-white border border-slate-200 rounded-xl px-5 py-3.5 flex items-center justify-between">
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                Sales Revenue (Booked Ex-GST)
+              </p>
+              <p className="text-lg font-bold text-navy-950 tabular-nums mt-0.5">
+                {formatAUD(metrics.netRevenue)}
+              </p>
+            </div>
+            <span className="text-xs text-slate-500 text-right">
+              {metrics.orderCount} non-cancelled orders
+            </span>
+          </div>
+          <div className="bg-white border border-emerald-200 rounded-xl px-5 py-3.5 flex items-center justify-between">
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">
+                Collected Payments (Tenders)
+              </p>
+              <p className="text-lg font-bold text-emerald-700 tabular-nums mt-0.5">
+                {formatAUD(metrics.collectedPayments)}
+              </p>
+            </div>
+            <span className="text-xs text-emerald-700 text-right">
+              {filteredPayments.length} confirmed payment(s)
+            </span>
+          </div>
+          <div className="bg-white border border-amber-200 rounded-xl px-5 py-3.5 flex items-center justify-between">
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-800">
+                Unpaid Orders Outstanding
+              </p>
+              <p className="text-lg font-bold text-amber-800 tabular-nums mt-0.5">
+                {formatAUD(metrics.unpaidOrdersBalance)}
+              </p>
+            </div>
+            <span className="text-xs text-amber-800 text-right">
+              {metrics.unpaidOrdersCount} unpaid / partial order(s)
+            </span>
           </div>
         </div>
 

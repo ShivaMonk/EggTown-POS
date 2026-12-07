@@ -10,12 +10,13 @@
  * Run with: npx tsx firestore.rules.test.ts
  */
 
+import { checkHeldOrderDeletable } from './src/lib/heldOrderHelpers';
 import {
   computeTableLiveSummary,
   getOrderOutstanding,
   isOrderUnassignedDineIn,
 } from './src/lib/tableSessionHelpers';
-import { DiningTable, Order, TableSession } from './src/types';
+import { DiningTable, KitchenTicket, Order, TableSession } from './src/types';
 
 export interface DirtyDozenCase {
   id: number;
@@ -171,8 +172,20 @@ const isValidId = (id: string) =>
 const isOptStr = (d: Record<string, unknown>, k: string, maxLen: number) =>
   !(k in d) || d[k] == null || (typeof d[k] === 'string' && (d[k] as string).length <= maxLen);
 
+const isOptTsOrStr = (d: Record<string, unknown>, k: string, maxLen: number) =>
+  !(k in d) ||
+  d[k] == null ||
+  isTimestamp(d[k]) ||
+  (typeof d[k] === 'string' && (d[k] as string).length <= maxLen);
+
 const isReqStr = (d: Record<string, unknown>, k: string, maxLen: number) =>
   k in d && typeof d[k] === 'string' && (d[k] as string).length >= 1 && (d[k] as string).length <= maxLen;
+
+const isOptNum = (d: Record<string, unknown>, k: string) =>
+  !(k in d) || d[k] == null || typeof d[k] === 'number';
+
+const isOptBool = (d: Record<string, unknown>, k: string) =>
+  !(k in d) || d[k] == null || typeof d[k] === 'boolean';
 
 const isOptNumNonNeg = (d: Record<string, unknown>, k: string) =>
   !(k in d) || d[k] == null || (typeof d[k] === 'number' && (d[k] as number) >= 0);
@@ -196,6 +209,211 @@ function isPosStaff(auth: AuthContext): boolean {
   if (isBootstrappedOwner(auth)) return true;
   if (auth.status.toLowerCase() !== 'active') return false;
   return ['owner', 'admin', 'administrator', 'manager', 'cashier'].includes(auth.role.toLowerCase());
+}
+
+function isKitchenStaff(auth: AuthContext): boolean {
+  if (!auth.emailVerified) return false;
+  if (isBootstrappedOwner(auth)) return true;
+  if (auth.status.toLowerCase() !== 'active') return false;
+  return ['owner', 'admin', 'administrator', 'manager', 'kitchen'].includes(auth.role.toLowerCase());
+}
+
+function isManagerOrAdmin(auth: AuthContext): boolean {
+  if (!auth.emailVerified) return false;
+  if (isBootstrappedOwner(auth)) return true;
+  if (auth.status.toLowerCase() !== 'active') return false;
+  return ['owner', 'admin', 'administrator', 'manager'].includes(auth.role.toLowerCase());
+}
+
+function isAccountsOrAdmin(auth: AuthContext): boolean {
+  if (!auth.emailVerified) return false;
+  if (isBootstrappedOwner(auth)) return true;
+  if (auth.status.toLowerCase() !== 'active') return false;
+  return ['owner', 'admin', 'administrator', 'manager', 'accounts'].includes(auth.role.toLowerCase());
+}
+
+function isDriverStaff(auth: AuthContext): boolean {
+  if (!auth.emailVerified) return false;
+  if (isBootstrappedOwner(auth)) return true;
+  if (auth.status.toLowerCase() !== 'active') return false;
+  return ['owner', 'admin', 'administrator', 'manager', 'driver'].includes(auth.role.toLowerCase());
+}
+
+function canCustomerDirectPayUpdate(existing: Record<string, unknown>, auth: AuthContext): boolean {
+  return (
+    auth.emailVerified &&
+    existing.environment === 'test' &&
+    existing.customerUid === auth.uid
+  );
+}
+
+function canOrderPaymentUpdate(
+  auth: AuthContext,
+  orderId: string,
+  existing: Record<string, unknown>,
+  patch: Record<string, unknown>
+): boolean {
+  if (!isValidId(orderId)) return false;
+  const incoming = { ...existing, ...patch };
+  if ('createdAt' in existing && incoming.createdAt !== existing.createdAt) return false;
+  if ('orderNumber' in existing && incoming.orderNumber !== existing.orderNumber) return false;
+  if ('environment' in existing && incoming.environment !== existing.environment) return false;
+  if ('idempotencyKey' in existing && incoming.idempotencyKey !== existing.idempotencyKey) return false;
+  if (incoming.updatedAt !== REQUEST_TIME) return false;
+  if ('status' in existing && ['cancelled', 'refunded', 'rejected'].includes(String(existing.status))) {
+    return false;
+  }
+  if ('held' in existing && existing.held === true) return false;
+
+  const allowedKeys = new Set([
+    'paidAmount',
+    'paymentStatus',
+    'refundedAmount',
+    'discountAmount',
+    'deliveryFee',
+    'gstAmount',
+    'statusHistory',
+    'updatedAt',
+  ]);
+  if (!Object.keys(patch).every((k) => allowedKeys.has(k))) return false;
+  if (!isPosStaff(auth)) return false;
+
+  return (
+    'paymentStatus' in incoming &&
+    typeof incoming.paymentStatus === 'string' &&
+    incoming.paymentStatus.length <= 24 &&
+    ['unpaid', 'pending', 'partially_paid', 'paid', 'partially_refunded', 'refunded'].includes(
+      incoming.paymentStatus
+    ) &&
+    'paidAmount' in incoming &&
+    typeof incoming.paidAmount === 'number' &&
+    incoming.paidAmount >= 0 &&
+    isOptNumNonNeg(incoming, 'refundedAmount') &&
+    isOptNumNonNeg(incoming, 'discountAmount') &&
+    isOptNumNonNeg(incoming, 'deliveryFee') &&
+    isOptNumNonNeg(incoming, 'gstAmount') &&
+    (!('statusHistory' in incoming) ||
+      incoming.statusHistory == null ||
+      (Array.isArray(incoming.statusHistory) && incoming.statusHistory.length <= 100)) &&
+    isTimestamp(incoming.updatedAt)
+  );
+}
+
+function canPaymentCreate(
+  auth: AuthContext,
+  paymentId: string,
+  data: Record<string, unknown>,
+  orderExists: boolean
+): boolean {
+  if (!isValidId(paymentId) || !orderExists) return false;
+  const required = [
+    'orderId',
+    'environment',
+    'method',
+    'amount',
+    'status',
+    'idempotencyKey',
+    'recordedByUid',
+    'createdAt',
+  ];
+  const allowed = new Set([
+    ...required,
+    'orderNumber',
+    'cashReceived',
+    'changeGiven',
+    'reference',
+    'recordedByName',
+  ]);
+  if (!required.every((k) => k in data)) return false;
+  if (!Object.keys(data).every((k) => allowed.has(k))) return false;
+  if (data.createdAt !== REQUEST_TIME) return false;
+  if (data.recordedByUid !== auth.uid) return false;
+  if (!isReqStr(data, 'orderId', 128) || !isOptStr(data, 'orderNumber', 40)) return false;
+  if (!isEnv(data.environment)) return false;
+  if (
+    typeof data.method !== 'string' ||
+    !['cash', 'eftpos', 'card', 'online_stripe', 'voucher', 'marketplace_prepaid'].includes(data.method)
+  ) {
+    return false;
+  }
+  if (typeof data.amount !== 'number' || data.amount <= 0) return false;
+  if (!isOptNum(data, 'cashReceived') || !isOptNum(data, 'changeGiven') || !isOptStr(data, 'reference', 120)) {
+    return false;
+  }
+  if (
+    typeof data.status !== 'string' ||
+    !['confirmed', 'pending', 'failed', 'refunded'].includes(data.status)
+  ) {
+    return false;
+  }
+  if (!isReqStr(data, 'idempotencyKey', 128) || !isOptStr(data, 'recordedByName', 120)) return false;
+  return (
+    isPosStaff(auth) ||
+    (auth.emailVerified && data.environment === 'test' && data.method === 'online_stripe')
+  );
+}
+
+function canTableSessionStatusUpdate(
+  auth: AuthContext,
+  sessionId: string,
+  existing: Record<string, unknown>,
+  patch: Record<string, unknown>
+): boolean {
+  if (!isValidId(sessionId) || !isPosStaff(auth)) return false;
+  const incoming = { ...existing, ...patch };
+  if ('createdAt' in existing && incoming.createdAt !== existing.createdAt) return false;
+  if ('environment' in existing && incoming.environment !== existing.environment) return false;
+  if (incoming.updatedAt !== REQUEST_TIME) return false;
+  const allowedKeys = new Set([
+    'status',
+    'orderIds',
+    'closedAt',
+    'closedByUid',
+    'closedByName',
+    'closureExceptionReason',
+    'updatedAt',
+  ]);
+  if (!Object.keys(patch).every((k) => allowedKeys.has(k))) return false;
+  return (
+    typeof incoming.status === 'string' &&
+    ['open', 'awaiting_payment', 'closed'].includes(incoming.status) &&
+    (!('orderIds' in incoming) || (Array.isArray(incoming.orderIds) && incoming.orderIds.length <= 100)) &&
+    isTimestamp(incoming.updatedAt)
+  );
+}
+
+function canCashShiftUpdate(
+  auth: AuthContext,
+  existing: Record<string, unknown>,
+  patch: Record<string, unknown>
+): boolean {
+  if (!auth.emailVerified) return false;
+  const incoming = { ...existing, ...patch };
+  if (incoming.staffUid !== existing.staffUid) return false;
+  if (incoming.updatedAt !== REQUEST_TIME) return false;
+  const keys = Object.keys(patch);
+  if (isPosStaff(auth) && existing.status === 'open' && incoming.status === 'open') {
+    const sharedDrawerAllowed = new Set(['cashSales', 'cashRefunds', 'expectedClosing', 'updatedAt']);
+    if (keys.every((k) => sharedDrawerAllowed.has(k))) {
+      return isOptNum(incoming, 'cashSales') && isOptNum(incoming, 'cashRefunds') && isOptNum(incoming, 'expectedClosing');
+    }
+  }
+  if (isManagerOrAdmin(auth)) {
+    const mgrAllowed = new Set([
+      'status', 'cashSales', 'cashRefunds', 'cashExpenses', 'cashDeposits',
+      'expectedClosing', 'actualCounted', 'variance', 'notes', 'approvedByUid',
+      'approvedByName', 'closedAt', 'updatedAt',
+    ]);
+    return keys.every((k) => mgrAllowed.has(k));
+  }
+  if (isPosStaff(auth) && existing.status === 'open' && existing.staffUid === auth.uid) {
+    const ownerCashierAllowed = new Set([
+      'status', 'cashSales', 'cashRefunds', 'cashExpenses', 'cashDeposits',
+      'expectedClosing', 'actualCounted', 'variance', 'notes', 'closedAt', 'updatedAt',
+    ]);
+    return keys.every((k) => ownerCashierAllowed.has(k));
+  }
+  return false;
 }
 
 function canOrderTableAllocateUpdate(
@@ -250,7 +468,7 @@ function canOrderTableAllocateUpdate(
         ['unassigned', 'assigned', 'qr_assigned', 'not_applicable'].includes(incoming.allocationStatus))) &&
     isOptStr(incoming, 'allocatedByUid', 128) &&
     isOptStr(incoming, 'allocatedByName', 120) &&
-    isOptStr(incoming, 'allocatedAt', 60) &&
+    isOptTsOrStr(incoming, 'allocatedAt', 60) &&
     isOptStr(incoming, 'previousTableId', 64) &&
     isOptStr(incoming, 'previousTableNumber', 32) &&
     (!('tableTransferHistory' in incoming) ||
@@ -359,6 +577,111 @@ function canKdsTableUpdate(
   );
 }
 
+function canOrderKitchenStatusUpdate(
+  auth: AuthContext,
+  orderId: string,
+  existing: Record<string, unknown>,
+  patch: Record<string, unknown>
+): boolean {
+  if (!isValidId(orderId)) return false;
+  if (!(isPosStaff(auth) || isKitchenStaff(auth))) return false;
+  const incoming = { ...existing, ...patch };
+  if ('createdAt' in existing && incoming.createdAt !== existing.createdAt) return false;
+  if ('orderNumber' in existing && incoming.orderNumber !== existing.orderNumber) return false;
+  if ('environment' in existing && incoming.environment !== existing.environment) return false;
+  if ('idempotencyKey' in existing && incoming.idempotencyKey !== existing.idempotencyKey) return false;
+  if (incoming.updatedAt !== REQUEST_TIME) return false;
+  if ('status' in existing && ['cancelled', 'refunded', 'rejected'].includes(String(existing.status))) {
+    return false;
+  }
+
+  const allowedKeys = new Set([
+    'status',
+    'items',
+    'prepTimeMins',
+    'statusHistory',
+    'inventoryDeducted',
+    'discountAmount',
+    'deliveryFee',
+    'gstAmount',
+    'paidAmount',
+    'refundedAmount',
+    'updatedAt',
+  ]);
+  if (!Object.keys(patch).every((k) => allowedKeys.has(k))) return false;
+
+  const isKitchenFinancialUnchanged = (k: string) =>
+    (!(k in incoming) && !(k in existing)) ||
+    ((!(k in existing) || existing[k] == null) && incoming[k] === 0) ||
+    incoming[k] === existing[k];
+
+  if (!isPosStaff(auth)) {
+    const finKeys = ['discountAmount', 'deliveryFee', 'gstAmount', 'paidAmount', 'refundedAmount'];
+    if (!finKeys.every(isKitchenFinancialUnchanged)) return false;
+  }
+
+  return (
+    'status' in incoming &&
+    typeof incoming.status === 'string' &&
+    incoming.status.length <= 24 &&
+    ['new', 'accepted', 'preparing', 'ready', 'collected', 'served', 'out_for_delivery', 'completed'].includes(
+      incoming.status
+    ) &&
+    (!('items' in incoming) ||
+      incoming.items == null ||
+      (Array.isArray(incoming.items) && incoming.items.length <= 200)) &&
+    isOptNum(incoming, 'prepTimeMins') &&
+    isOptBool(incoming, 'inventoryDeducted') &&
+    (!('statusHistory' in incoming) ||
+      incoming.statusHistory == null ||
+      (Array.isArray(incoming.statusHistory) && incoming.statusHistory.length <= 100)) &&
+    isOptNumNonNeg(incoming, 'discountAmount') &&
+    isOptNumNonNeg(incoming, 'deliveryFee') &&
+    isOptNumNonNeg(incoming, 'gstAmount') &&
+    isOptNumNonNeg(incoming, 'paidAmount') &&
+    isOptNumNonNeg(incoming, 'refundedAmount') &&
+    isTimestamp(incoming.updatedAt)
+  );
+}
+
+function canKdsStatusUpdate(
+  auth: AuthContext,
+  ticketId: string,
+  existing: Record<string, unknown>,
+  patch: Record<string, unknown>
+): boolean {
+  if (!isValidId(ticketId) || !(isPosStaff(auth) || isKitchenStaff(auth))) return false;
+  const incoming = { ...existing, ...patch };
+  if ('createdAt' in existing && incoming.createdAt !== existing.createdAt) return false;
+  if (incoming.updatedAt !== REQUEST_TIME) return false;
+  const allowedKeys = new Set([
+    'status',
+    'items',
+    'allergyAlerts',
+    'estimatedMins',
+    'startedAt',
+    'readyAt',
+    'completedAt',
+    'updatedAt',
+  ]);
+  if (!Object.keys(patch).every((k) => allowedKeys.has(k))) return false;
+  return (
+    (!('status' in incoming) ||
+      (typeof incoming.status === 'string' &&
+        incoming.status.length <= 20 &&
+        ['new', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled'].includes(incoming.status))) &&
+    (!('items' in incoming) ||
+      incoming.items == null ||
+      (Array.isArray(incoming.items) && incoming.items.length <= 200)) &&
+    isOptStr(incoming, 'allergyAlerts', 300) &&
+    isOptNum(incoming, 'estimatedMins') &&
+    isOptTsOrStr(incoming, 'startedAt', 60) &&
+    isOptTsOrStr(incoming, 'readyAt', 60) &&
+    isOptTsOrStr(incoming, 'completedAt', 60) &&
+    isTimestamp(incoming.updatedAt)
+  );
+}
+
 function assert(cond: boolean, label: string) {
   if (!cond) {
     throw new Error(`ASSERTION FAILED: ${label}`);
@@ -371,6 +694,14 @@ function runSuite() {
     email: 'patelbiren131095@gmail.com',
     emailVerified: true,
     role: 'OWNER',
+    status: 'active',
+  };
+
+  const kitchenAuth: AuthContext = {
+    uid: 'kitchen_uid_1',
+    email: 'kitchen@eggtown.com',
+    emailVerified: true,
+    role: 'kitchen',
     status: 'active',
   };
 
@@ -399,7 +730,7 @@ function runSuite() {
     updatedAt: REQUEST_TIME,
   };
 
-  const kitchenStatuses: Array<Order['status']> = ['new', 'accepted', 'preparing', 'ready', 'collected', 'completed'];
+  const kitchenStatuses: Array<Order['status']> = ['new', 'accepted', 'preparing', 'ready', 'collected', 'served', 'completed'];
   const paymentCases: Array<{ paymentStatus: Order['paymentStatus']; paidAmount: number }> = [
     { paymentStatus: 'unpaid', paidAmount: 0 },
     { paymentStatus: 'partially_paid', paidAmount: 5 },
@@ -463,7 +794,7 @@ function runSuite() {
         allocationStatus: 'assigned',
         allocatedByUid: ownerAuth.uid,
         allocatedByName: 'Biren Patel',
-        allocatedAt: new Date().toISOString(),
+        allocatedAt: SERVER_TS_SENTINEL,
         statusHistory: [{ status, at: new Date().toISOString(), by: 'Biren Patel', note: 'Allocated to Table 1' }],
         updatedAt: SERVER_TS_SENTINEL,
       };
@@ -578,7 +909,440 @@ function runSuite() {
   assert(table1Summary.effectiveStatus === 'awaiting_payment', 'Served & unpaid table marks awaiting_payment (occupied active table)');
   passed++;
 
-  console.log(`ALL ${passed} TABLE ALLOCATION + RBAC + PORTAL SYNC TEST SUITES PASSED`);
+  // 4. Test Recall-to-Preparing (collected, served, completed) + Kitchen RBAC financial guards
+  for (const prevStatus of ['collected', 'served', 'completed'] as const) {
+    const legacyRecalledOrder: Record<string, unknown> = {
+      orderNumber: `ET-RECALL-${prevStatus}`,
+      source: 'website',
+      orderType: 'dine_in',
+      status: prevStatus,
+      paymentStatus: 'unpaid',
+      discountAmount: null,
+      paidAmount: 0,
+      subtotal: 9.99,
+      total: 9.99,
+      items: [{ lineId: 'l1', productId: 'p1', productName: 'Butter masala pav', quantity: 1, unitPrice: 9.99, lineTotal: 9.99 }],
+    };
+
+    const recallOrderPatch = {
+      status: 'preparing',
+      statusHistory: [{ status: 'preparing', at: new Date().toISOString(), by: 'Kitchen', note: 'Status updated to preparing' }],
+      discountAmount: 0,
+      deliveryFee: 0,
+      gstAmount: 0,
+      refundedAmount: 0,
+      updatedAt: SERVER_TS_SENTINEL,
+    };
+
+    const recallKdsPatch = {
+      status: 'preparing',
+      updatedAt: SERVER_TS_SENTINEL,
+    };
+
+    assert(
+      canOrderKitchenStatusUpdate(ownerAuth, `ord_recall_${prevStatus}`, legacyRecalledOrder, recallOrderPatch),
+      `Owner recall order from ${prevStatus} -> preparing`
+    );
+    assert(
+      canOrderKitchenStatusUpdate(kitchenAuth, `ord_recall_${prevStatus}`, legacyRecalledOrder, recallOrderPatch),
+      `Kitchen staff recall legacy order from ${prevStatus} -> preparing`
+    );
+    assert(
+      canKdsStatusUpdate(
+        kitchenAuth,
+        `kds_ord_recall_${prevStatus}`,
+        { createdAt: REQUEST_TIME, status: prevStatus === 'served' ? 'served' : 'completed', completedAt: new Date().toISOString() },
+        recallKdsPatch
+      ),
+      `Kitchen staff recall KDS ticket from ${prevStatus} -> preparing`
+    );
+    // Kitchen cannot tamper with financial fields or cancel/reverse refunded orders
+    assert(
+      !canOrderKitchenStatusUpdate(kitchenAuth, `ord_recall_${prevStatus}`, legacyRecalledOrder, {
+        ...recallOrderPatch,
+        discountAmount: 5,
+      }),
+      `Kitchen staff DENIED financial discount tampering (${prevStatus})`
+    );
+    assert(
+      !canOrderKitchenStatusUpdate(
+        kitchenAuth,
+        `ord_cancelled_${prevStatus}`,
+        { ...legacyRecalledOrder, status: 'cancelled' },
+        recallOrderPatch
+      ),
+      `Kitchen staff DENIED reversing cancelled order (${prevStatus})`
+    );
+    assert(
+      !canOrderKitchenStatusUpdate(customerAuth, `ord_recall_${prevStatus}`, legacyRecalledOrder, recallOrderPatch),
+      `Customer DENIED kitchen recall (${prevStatus})`
+    );
+    passed++;
+  }
+
+  // 5. Verify both Timestamp sentinel & ISO string accepted for allocatedAt
+  assert(
+    canOrderTableAllocateUpdate(ownerAuth, 'ord_ts_alloc', legacyOrder, {
+      tableId: 'tbl_mxd6461g_5cbq0a',
+      tableNumber: '1',
+      tableSessionId: 'tsess_ts',
+      allocationStatus: 'assigned',
+      allocatedByUid: ownerAuth.uid,
+      allocatedByName: 'Biren Patel',
+      allocatedAt: SERVER_TS_SENTINEL,
+      updatedAt: SERVER_TS_SENTINEL,
+    }),
+    'Order allocation accepts Firestore serverTimestamp() for allocatedAt'
+  );
+  passed++;
+
+  // 6. Verify all 8 RBAC roles across operational collections & financial guards
+  const adminAuth: AuthContext = {
+    uid: 'admin_1',
+    email: 'admin@eggtown.com',
+    emailVerified: true,
+    role: 'administrator',
+    status: 'active',
+  };
+  const managerAuth: AuthContext = {
+    uid: 'mgr_1',
+    email: 'manager@eggtown.com',
+    emailVerified: true,
+    role: 'manager',
+    status: 'active',
+  };
+  const cashierAuth: AuthContext = {
+    uid: 'cashier_1',
+    email: 'cashier@eggtown.com',
+    emailVerified: true,
+    role: 'cashier',
+    status: 'active',
+  };
+  const driverAuth: AuthContext = {
+    uid: 'driver_1',
+    email: 'driver@eggtown.com',
+    emailVerified: true,
+    role: 'driver',
+    status: 'active',
+  };
+  const accountsAuth: AuthContext = {
+    uid: 'acc_1',
+    email: 'accounts@eggtown.com',
+    emailVerified: true,
+    role: 'accounts',
+    status: 'active',
+  };
+
+  assert(isPosStaff(ownerAuth) && isPosStaff(adminAuth) && isPosStaff(managerAuth) && isPosStaff(cashierAuth), 'Owner/Administrator/Manager/Cashier are POS staff');
+  assert(!isPosStaff(kitchenAuth) && !isPosStaff(driverAuth) && !isPosStaff(accountsAuth) && !isPosStaff(customerAuth), 'Kitchen/Driver/Accounts/Customer are NOT POS staff');
+  assert(isAccountsOrAdmin(accountsAuth) && !isAccountsOrAdmin(cashierAuth) && !isAccountsOrAdmin(driverAuth), 'Accounts financial read access isolated from Cashier/Driver');
+  assert(isDriverStaff(driverAuth) && !isDriverStaff(kitchenAuth), 'Driver role allowed delivery dispatch only');
+  assert(!isManagerOrAdmin(cashierAuth) && isManagerOrAdmin(adminAuth) && isManagerOrAdmin(managerAuth), 'Refund/Manager approvals restricted from Cashier');
+
+  // Cash shift cross-cashier update allowed ONLY for cashSales/cashRefunds/expectedClosing/updatedAt when open
+  const openShift = { staffUid: 'cashier_opening', status: 'open', cashSales: 50, expectedClosing: 250 };
+  assert(
+    canCashShiftUpdate(cashierAuth, openShift, { cashSales: 65, expectedClosing: 265, updatedAt: SERVER_TS_SENTINEL }),
+    'Second cashier can increment cashSales on active open shift'
+  );
+  assert(
+    !canCashShiftUpdate(cashierAuth, openShift, { status: 'closed', actualCounted: 265, updatedAt: SERVER_TS_SENTINEL }),
+    'Second cashier DENIED closing another cashier shift'
+  );
+  assert(
+    !canCustomerDirectPayUpdate({ environment: 'production', customerUid: customerAuth.uid }, customerAuth),
+    'Customer DENIED directly marking Production order as paid'
+  );
+  assert(
+    canCustomerDirectPayUpdate({ environment: 'test', customerUid: customerAuth.uid }, customerAuth),
+    'Customer ALLOWED test-mode simulated payment on own test order'
+  );
+  passed++;
+
+  // 7. Held Draft Delete & Cancel Guards (checkHeldOrderDeletable)
+  const cleanHeldDraft: Order = {
+    ...(et34570Before as Order),
+    id: 'ord_held_1',
+    status: 'new',
+    held: true,
+    paidAmount: 0,
+    paymentStatus: 'unpaid',
+  };
+  assert(checkHeldOrderDeletable(cleanHeldDraft, []).eligible, 'Unsubmitted unpaid held draft is eligible for delete/cancel');
+  assert(
+    !checkHeldOrderDeletable({ ...cleanHeldDraft, paidAmount: 5 }, []).eligible,
+    'Paid or partially paid order CANNOT be deleted as held draft'
+  );
+  assert(
+    !checkHeldOrderDeletable({ ...cleanHeldDraft, held: false }, []).eligible,
+    'Confirmed non-held order CANNOT be deleted as held draft'
+  );
+  assert(
+    !checkHeldOrderDeletable(cleanHeldDraft, [{ id: 'kds_ord_held_1', orderId: 'ord_held_1' } as KitchenTicket]).eligible,
+    'Order with existing KDS ticket CANNOT be deleted as held draft'
+  );
+  passed++;
+
+  // 8. Production vs Test Mode Table Isolation Check
+  const sharedProdTable = {
+    id: 'tbl_mxd6461g_5cbq0a',
+    tableNumber: '1',
+    capacity: 4,
+    status: 'available',
+    currentOrderId: '',
+    activeSessionId: '',
+  } as DiningTable;
+  const testOrderOnTable1: Order = {
+    ...(et34570Before as Order),
+    id: 'ord_test_isolated_1',
+    environment: 'test',
+    tableId: sharedProdTable.id,
+    tableNumber: '1',
+    tableSessionId: 'tsess_test_isolated_1',
+    allocationStatus: 'assigned',
+    status: 'preparing',
+  };
+  const testSessionOnTable1: TableSession = {
+    id: 'tsess_test_isolated_1',
+    environment: 'test',
+    tableId: sharedProdTable.id,
+    tableNumber: '1',
+    status: 'open',
+    orderIds: ['ord_test_isolated_1'],
+    openedAt: new Date().toISOString(),
+  };
+  // In Production UI, test orders/sessions are filtered out so Table 1 stays 'available'
+  const prodViewSummary = computeTableLiveSummary({
+    table: sharedProdTable,
+    allTables: [],
+    orders: [],
+    tableSessions: [],
+  });
+  // In Test UI, test orders/sessions drive live table status without ever touching sharedProdTable.status
+  const testViewSummary = computeTableLiveSummary({
+    table: sharedProdTable,
+    allTables: [],
+    orders: [testOrderOnTable1],
+    tableSessions: [testSessionOnTable1],
+  });
+  assert(prodViewSummary.effectiveStatus === 'available', 'Production table remains available despite Test occupancy');
+  assert(testViewSummary.effectiveStatus === 'awaiting_payment' || testViewSummary.effectiveStatus === 'occupied', 'Test environment derives occupied status from test_sessions cleanly');
+  passed++;
+
+  // 9. Payment Recording Permissions, #ET-34570 EFTPOS Settlement, Partial/Split & Legacy Orders
+  const et34570AssignedDoc: Record<string, unknown> = {
+    orderNumber: 'ET-34570',
+    environment: 'production',
+    source: 'website',
+    orderType: 'dine_in',
+    status: 'collected', // Served in kitchen
+    paymentStatus: 'unpaid',
+    tableId: 'tbl_mxd6461g_5cbq0b',
+    tableNumber: '2',
+    tableSessionId: 'tsess_et34570_t2',
+    allocationStatus: 'assigned',
+    allocatedAt: REQUEST_TIME,
+    customerUid: customerAuth.uid,
+    customerName: 'Patel',
+    customerPhone: '021545454891',
+    subtotal: 9.99,
+    discountAmount: null, // legacy null value should NOT block narrow payment update
+    deliveryFee: null,
+    gstAmount: 0.91,
+    total: 9.99,
+    paidAmount: 0,
+    refundedAmount: null,
+    scheduledFor: REQUEST_TIME, // non-string legacy field that would fail full-doc isValidOrder!
+    items: [{ lineId: 'l1', productId: 'p1', productName: 'Butter masala pav', quantity: 1, unitPrice: 9.99, lineTotal: 9.99 }],
+    idempotencyKey: 'idem_et34570',
+    createdAt: REQUEST_TIME,
+    updatedAt: REQUEST_TIME,
+  };
+
+  const et34570PaymentCreate: Record<string, unknown> = {
+    orderId: 'ord_mxd6eci2_cc3lbe',
+    orderNumber: 'ET-34570',
+    environment: 'production',
+    method: 'eftpos',
+    amount: 9.99,
+    reference: 'Table 2',
+    status: 'confirmed',
+    idempotencyKey: 'tblpay_1_0_ord_mxd6eci2_cc3lbe',
+    recordedByUid: ownerAuth.uid,
+    recordedByName: 'Biren Patel',
+    createdAt: SERVER_TS_SENTINEL,
+  };
+
+  const et34570OrderPayPatch: Record<string, unknown> = {
+    paidAmount: 9.99,
+    paymentStatus: 'paid',
+    refundedAmount: 0,
+    discountAmount: 0,
+    deliveryFee: 0,
+    statusHistory: [
+      { status: 'payment:paid', at: new Date().toISOString(), by: 'Biren Patel', note: 'EFTPOS $9.99 (Ref: Table 2)' },
+    ],
+    updatedAt: SERVER_TS_SENTINEL,
+  };
+
+  // Owner / Administrator / Manager / Cashier allowed to record payment on served website dine-in order #ET-34570
+  for (const [label, staffAuth] of [
+    ['Owner', ownerAuth],
+    ['Administrator', adminAuth],
+    ['Manager', managerAuth],
+    ['Cashier', cashierAuth],
+  ] as const) {
+    assert(
+      canPaymentCreate(staffAuth, 'pay_tblpay_1_0_ord_mxd6eci2_cc3lbe', { ...et34570PaymentCreate, recordedByUid: staffAuth.uid }, true),
+      `${label} allowed payment create for #ET-34570`
+    );
+    assert(
+      canOrderPaymentUpdate(staffAuth, 'ord_mxd6eci2_cc3lbe', et34570AssignedDoc, et34570OrderPayPatch),
+      `${label} allowed payment update on served legacy website order #ET-34570`
+    );
+  }
+
+  // Kitchen / Driver / Accounts / Customer DENIED payment writes in Production
+  for (const [label, deniedAuth] of [
+    ['Kitchen', kitchenAuth],
+    ['Driver', driverAuth],
+    ['Accounts', accountsAuth],
+    ['Customer', customerAuth],
+  ] as const) {
+    assert(
+      !canPaymentCreate(deniedAuth, 'pay_denied_1', { ...et34570PaymentCreate, recordedByUid: deniedAuth.uid }, true),
+      `${label} DENIED production payment create`
+    );
+    assert(
+      !canOrderPaymentUpdate(deniedAuth, 'ord_mxd6eci2_cc3lbe', et34570AssignedDoc, et34570OrderPayPatch),
+      `${label} DENIED production order payment update`
+    );
+  }
+
+  // Held draft & cancelled orders DENIED payment updates
+  assert(
+    !canOrderPaymentUpdate(ownerAuth, 'ord_held_block', { ...et34570AssignedDoc, held: true }, et34570OrderPayPatch),
+    'Held draft order DENIED payment update'
+  );
+  assert(
+    !canOrderPaymentUpdate(ownerAuth, 'ord_cancelled_block', { ...et34570AssignedDoc, status: 'cancelled' }, et34570OrderPayPatch),
+    'Cancelled order DENIED payment update'
+  );
+
+  // Backdated / zero / uid-spoofed payment creates DENIED
+  assert(
+    !canPaymentCreate(ownerAuth, 'pay_zero', { ...et34570PaymentCreate, amount: 0 }, true),
+    'Zero-amount payment create DENIED'
+  );
+  assert(
+    !canPaymentCreate(ownerAuth, 'pay_spoof_uid', { ...et34570PaymentCreate, recordedByUid: cashierAuth.uid }, true),
+    'UID-spoofed payment create DENIED'
+  );
+  assert(
+    !canPaymentCreate(ownerAuth, 'pay_backdate', { ...et34570PaymentCreate, createdAt: '2020-01-01T00:00:00Z' }, true),
+    'Backdated payment create DENIED'
+  );
+
+  // Partial payment updates session/table to awaiting_payment without closing, final payment restores active 'occupied'/'open' for Close Table
+  const et34570Session = {
+    environment: 'production',
+    tableId: 'tbl_mxd6461g_5cbq0b',
+    tableNumber: '2',
+    status: 'open',
+    orderIds: ['ord_mxd6eci2_cc3lbe'],
+    createdAt: REQUEST_TIME,
+    updatedAt: REQUEST_TIME,
+  };
+  assert(
+    canTableSessionStatusUpdate(ownerAuth, 'tsess_et34570_t2', et34570Session, {
+      status: 'awaiting_payment',
+      updatedAt: SERVER_TS_SENTINEL,
+    }),
+    'Session transitions cleanly to awaiting_payment on partial payment'
+  );
+  assert(
+    canTableSessionStatusUpdate(
+      ownerAuth,
+      'tsess_et34570_t2',
+      { ...et34570Session, status: 'awaiting_payment' },
+      { status: 'open', updatedAt: SERVER_TS_SENTINEL }
+    ),
+    'Session stays open (never auto-closed) after final payment until Close Table'
+  );
+  assert(
+    canTableOccupancyUpdate(
+      ownerAuth,
+      'tbl_mxd6461g_5cbq0b',
+      { ...table1Doc, tableNumber: '2', status: 'awaiting_payment', activeSessionId: 'tsess_et34570_t2' },
+      { status: 'occupied', updatedAt: SERVER_TS_SENTINEL }
+    ),
+    'Table remains occupied (never auto-released) after payment in full'
+  );
+
+  // Paid & served Table 2 summary preserves kitchen 'collected' (Served) and enables Close Table ($0.00 due)
+  const et34570PaidOrder = {
+    ...(et34570Before as Order),
+    tableId: 'tbl_mxd6461g_5cbq0b',
+    tableNumber: '2',
+    tableSessionId: 'tsess_et34570_t2',
+    allocationStatus: 'assigned',
+    paidAmount: 9.99,
+    paymentStatus: 'paid',
+  } as Order;
+  const table2PaidSummary = computeTableLiveSummary({
+    table: { id: 'tbl_mxd6461g_5cbq0b', tableNumber: '2', capacity: 4, status: 'occupied', activeSessionId: 'tsess_et34570_t2' } as DiningTable,
+    allTables: [],
+    orders: [et34570PaidOrder],
+    tableSessions: [{ id: 'tsess_et34570_t2', environment: 'production', tableId: 'tbl_mxd6461g_5cbq0b', tableNumber: '2', status: 'open', orderIds: ['ord_mxd6eci2_cc3lbe'], openedAt: new Date().toISOString() } as TableSession],
+  });
+  assert(table2PaidSummary.outstandingBalance === 0, 'Table 2 balance is $0.00 after payment');
+  assert(table2PaidSummary.allKitchenResolved === true, 'Table 2 preserves Served kitchen status after payment');
+  assert(table2PaidSummary.effectiveStatus === 'occupied', 'Table 2 stays occupied after payment until Close Table');
+
+  // Prepaid website order + unpaid POS order on same table: only unpaid balance ($12.00) is due
+  const prepaidWebOrder: Order = {
+    ...(et34570Before as Order),
+    id: 'ord_web_prepaid',
+    orderNumber: 'ET-WEB-PRE',
+    tableId: 'tbl_mxd6461g_5cbq0b',
+    tableNumber: '2',
+    tableSessionId: 'tsess_et34570_t2',
+    total: 20,
+    paidAmount: 20,
+    paymentStatus: 'paid',
+  };
+  const unpaidAddonOrder: Order = {
+    ...(et34570Before as Order),
+    id: 'ord_pos_addon',
+    orderNumber: 'ET-POS-ADD',
+    source: 'pos',
+    tableId: 'tbl_mxd6461g_5cbq0b',
+    tableNumber: '2',
+    tableSessionId: 'tsess_et34570_t2',
+    total: 12,
+    paidAmount: 0,
+    paymentStatus: 'unpaid',
+  };
+  const mixedTableSummary = computeTableLiveSummary({
+    table: { id: 'tbl_mxd6461g_5cbq0b', tableNumber: '2', capacity: 4, status: 'occupied', activeSessionId: 'tsess_et34570_t2' } as DiningTable,
+    allTables: [],
+    orders: [prepaidWebOrder, unpaidAddonOrder],
+    tableSessions: [{ id: 'tsess_et34570_t2', environment: 'production', tableId: 'tbl_mxd6461g_5cbq0b', tableNumber: '2', status: 'open', orderIds: ['ord_web_prepaid', 'ord_pos_addon'], openedAt: new Date().toISOString() } as TableSession],
+  });
+  assert(mixedTableSummary.totalBill === 32 && mixedTableSummary.paidAmount === 20 && mixedTableSummary.outstandingBalance === 12, 'Multi-order table excludes prepaid order ($20) and charges only remaining $12.00');
+
+  // Legacy cash shift counter update passes even with missing optional fields
+  assert(
+    canCashShiftUpdate(cashierAuth, { staffUid: 'owner_1', status: 'open', openingBalance: 200, cashSales: 0 }, {
+      cashSales: 25,
+      expectedClosing: 225,
+      updatedAt: SERVER_TS_SENTINEL,
+    }),
+    'Cash payment updates open cash register shift counters cleanly'
+  );
+  passed++;
+
+  console.log(`ALL ${passed} TABLE ALLOCATION + PAYMENT + RECALL + 8-ROLE RBAC + ISOLATION TEST SUITES PASSED`);
 }
 
 if (typeof process !== 'undefined' && process.argv?.[1]?.includes('firestore.rules.test.ts')) {

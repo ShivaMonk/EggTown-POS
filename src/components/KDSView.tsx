@@ -15,11 +15,14 @@ import {
   RotateCcw,
   UtensilsCrossed,
 } from 'lucide-react';
-import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { useApp } from '../contexts/AppContext';
 import { formatBrisbaneTime, toDate } from '../lib/calculations';
-import { db, formatUserFriendlyError, handleFirestoreError, OperationType } from '../lib/firebase';
-import { cleanPayload, updateOrderStatusSynced } from '../lib/firestoreOps';
+import { formatUserFriendlyError } from '../lib/firebase';
+import {
+  recallKitchenOrderAtomic,
+  syncKitchenItemCompleted,
+  updateOrderStatusSynced,
+} from '../lib/firestoreOps';
 import {
   buildOrderPrintHtml,
   downloadPdfDocument,
@@ -76,7 +79,7 @@ export const KDSView: React.FC = () => {
   const completedOrders = useMemo(
     () =>
       orders
-        .filter((o) => ['completed', 'collected', 'out_for_delivery'].includes(o.status))
+        .filter((o) => ['completed', 'collected', 'served', 'out_for_delivery'].includes(o.status))
         .slice(0, 20),
     [orders]
   );
@@ -101,23 +104,20 @@ export const KDSView: React.FC = () => {
   };
 
   const toggleItemCompleted = async (order: Order, lineId: string) => {
-    const nextItems = order.items.map((item) =>
-      cleanPayload({
-        ...(item as unknown as Record<string, unknown>),
-        completed: item.lineId === lineId ? !item.completed : Boolean(item.completed),
-      })
-    );
     try {
-      await updateDoc(doc(db, 'orders', order.id), {
-        items: nextItems,
-        updatedAt: serverTimestamp(),
-      });
+      await syncKitchenItemCompleted({ order, lineId });
     } catch (error) {
-      try {
-        handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
-      } catch (wrappedErr) {
-        addToast('error', formatUserFriendlyError(wrappedErr, 'Unable to update item status.'));
-      }
+      addToast('error', formatUserFriendlyError(error, 'Unable to update item status.'));
+    }
+  };
+
+  const handleRecallToPreparing = async (order: Order) => {
+    if (!userAccount) return;
+    try {
+      await recallKitchenOrderAtomic({ order, actor: userAccount });
+      addToast('success', `#${order.orderNumber} recalled to Preparing on Kitchen Display.`);
+    } catch (error) {
+      addToast('error', formatUserFriendlyError(error, 'Unable to recall order to preparing.'));
     }
   };
 
@@ -162,14 +162,14 @@ export const KDSView: React.FC = () => {
         nextStatus,
         actor: userAccount,
         note:
-          order.orderType === 'dine_in' && nextStatus === 'collected'
+          order.orderType === 'dine_in' && ['collected', 'served'].includes(nextStatus)
             ? 'Kitchen marked order served (table remains open until paid & closed)'
             : undefined,
         recipes,
         ingredients,
       });
       const label =
-        order.orderType === 'dine_in' && nextStatus === 'collected'
+        order.orderType === 'dine_in' && ['collected', 'served'].includes(nextStatus)
           ? 'SERVED (Cleared from KDS · Table remains open)'
           : nextStatus.replace('_', ' ').toUpperCase();
       addToast(
@@ -523,7 +523,7 @@ export const KDSView: React.FC = () => {
                     {order.tableNumber ? ` · T${order.tableNumber}` : ''}
                   </span>
                   <span className="text-xs text-slate-400 uppercase">
-                    {order.orderType === 'dine_in' && order.status === 'collected'
+                    {order.orderType === 'dine_in' && ['collected', 'served'].includes(order.status)
                       ? 'Served'
                       : order.status.replace('_', ' ')}
                   </span>
@@ -537,7 +537,7 @@ export const KDSView: React.FC = () => {
                 </div>
                 <button
                   type="button"
-                  onClick={() => advanceOrder(order, 'preparing')}
+                  onClick={() => handleRecallToPreparing(order)}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-amber-400/40 bg-amber-500/15 py-2 text-xs font-bold text-amber-300 hover:bg-amber-500/25"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />

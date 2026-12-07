@@ -431,23 +431,117 @@ async function startServer() {
     }
   });
 
-  // Server-side Australian GST & Order Total Verification
-  app.post('/api/pricing/verify', (req, res) => {
+  // Server-side Catalog, Coupon & Australian GST Order Total Verification
+  async function runFirestorePublicQuery(collectionId: string): Promise<Array<{ id: string; fields: Record<string, Record<string, unknown>> }>> {
+    const cfg = getFirebaseConfig();
+    if (!cfg.projectId) return [];
+    const databaseId = cfg.firestoreDatabaseId || '(default)';
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(databaseId)}/documents:runQuery`;
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId }],
+            limit: 200,
+          },
+        }),
+        signal: AbortSignal.timeout(2500),
+      });
+      if (!resp.ok) return [];
+      const rows = (await resp.json()) as Array<{ document?: { name?: string; fields?: Record<string, Record<string, unknown>> } }>;
+      return rows
+        .filter((r) => Boolean(r.document?.fields))
+        .map((r) => ({
+          id: String(r.document?.name ?? '').split('/').pop() || '',
+          fields: r.document?.fields ?? {},
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  app.post('/api/pricing/verify', async (req, res) => {
     const items = Array.isArray(req.body?.items) ? req.body.items : [];
-    const discountAmount = Math.max(0, Number(req.body?.discountAmount ?? 0));
+    const requestedDiscount = Math.max(0, Number(req.body?.discountAmount ?? 0));
+    const couponCode = typeof req.body?.couponCode === 'string' ? req.body.couponCode.trim().toUpperCase() : '';
     const deliveryFee = Math.max(0, Number(req.body?.deliveryFee ?? 0));
     const gstRegistered = Boolean(req.body?.gstRegistered);
 
+    const [catalogDocs, modifierDocs, couponDocs] = await Promise.all([
+      runFirestorePublicQuery('menu_products'),
+      runFirestorePublicQuery('product_modifiers'),
+      couponCode ? runFirestorePublicQuery('coupons') : Promise.resolve([]),
+    ]);
+
+    const productPriceMap = new Map<string, { price: number; gstClassification?: string }>();
+    for (const d of catalogDocs) {
+      const price = Number(decodeFirestoreValue(d.fields.price) ?? NaN);
+      if (Number.isFinite(price) && price >= 0) {
+        productPriceMap.set(d.id, {
+          price,
+          gstClassification: decodeFirestoreValue(d.fields.gstClassification) as string | undefined,
+        });
+      }
+    }
+
+    const modifierPriceMap = new Map<string, number>();
+    for (const d of modifierDocs) {
+      const price = Number(decodeFirestoreValue(d.fields.price) ?? NaN);
+      if (Number.isFinite(price) && price >= 0) {
+        modifierPriceMap.set(d.id, price);
+      }
+    }
+
     let subtotal = 0;
     let taxableTotal = 0;
+    let catalogVerified = productPriceMap.size > 0;
 
     for (const item of items) {
-      const lineTotal = Math.max(0, Number(item.lineTotal ?? 0));
+      const qty = Math.max(1, Number(item.quantity ?? 1) || 1);
+      const prodMatch = typeof item.productId === 'string' ? productPriceMap.get(item.productId) : undefined;
+      let lineTotal = Math.max(0, Number(item.lineTotal ?? 0));
+      let gstClass = item.gstClassification;
+
+      if (prodMatch) {
+        const addonList = Array.isArray(item.addons) ? item.addons : [];
+        let addonsSum = 0;
+        for (const a of addonList) {
+          const modPrice = typeof a?.id === 'string' ? modifierPriceMap.get(a.id) : undefined;
+          addonsSum += modPrice !== undefined ? modPrice : Math.max(0, Number(a?.price ?? 0));
+        }
+        lineTotal = roundMoney((prodMatch.price + addonsSum) * qty);
+        gstClass = prodMatch.gstClassification || gstClass;
+      } else if (productPriceMap.size > 0 && item.productId && !String(item.productId).startsWith('custom')) {
+        catalogVerified = false;
+      }
+
       subtotal += lineTotal;
-      if (item.gstClassification !== 'gst_free' && item.gstClassification !== 'input_taxed') {
+      if (gstClass !== 'gst_free' && gstClass !== 'input_taxed') {
         taxableTotal += lineTotal;
       }
     }
+
+    let discountAmount = requestedDiscount;
+    if (couponCode && couponDocs.length > 0) {
+      const matchedCoupon = couponDocs.find(
+        (c) => String(decodeFirestoreValue(c.fields.code) ?? '').trim().toUpperCase() === couponCode
+      );
+      if (matchedCoupon) {
+        const isActive = decodeFirestoreValue(matchedCoupon.fields.active) !== false;
+        const minOrder = Math.max(0, Number(decodeFirestoreValue(matchedCoupon.fields.minOrder) ?? 0));
+        const type = String(decodeFirestoreValue(matchedCoupon.fields.type) ?? 'fixed');
+        const val = Math.max(0, Number(decodeFirestoreValue(matchedCoupon.fields.value) ?? 0));
+        if (isActive && subtotal >= minOrder) {
+          discountAmount =
+            type === 'percent'
+              ? roundMoney(subtotal * (Math.min(100, val) / 100))
+              : roundMoney(Math.min(subtotal, val));
+        }
+      }
+    }
+    discountAmount = roundMoney(Math.min(subtotal, Math.max(0, discountAmount)));
 
     const discountedSubtotal = Math.max(0, subtotal - discountAmount);
     const taxableRatio = subtotal > 0 ? taxableTotal / subtotal : 1;
@@ -458,11 +552,12 @@ async function startServer() {
 
     res.json({
       subtotal: roundMoney(subtotal),
-      discountAmount: roundMoney(discountAmount),
+      discountAmount,
       deliveryFee: roundMoney(deliveryFee),
       gstAmount,
       total,
       currency: 'AUD',
+      catalogVerified,
     });
   });
 
@@ -477,9 +572,9 @@ async function startServer() {
       return;
     }
 
-    const { orderNumber, totalAud, customerEmail, returnUrl } = req.body ?? {};
+    const { orderNumber, totalAud, customerEmail, returnUrl, environment } = req.body ?? {};
     const amountCents = Math.round(Number(totalAud ?? 0) * 100);
-    if (!orderNumber || amountCents < 50) {
+    if (!orderNumber || !Number.isFinite(amountCents) || amountCents < 50) {
       res.status(400).json({ configured: true, error: 'Invalid order amount for Stripe checkout.' });
       return;
     }
@@ -496,10 +591,12 @@ async function startServer() {
       form.append('line_items[0][price_data][product_data][name]', `The Egg Town Brisbane Order #${orderNumber}`);
       form.append('line_items[0][price_data][unit_amount]', String(amountCents));
       form.append('line_items[0][quantity]', '1');
+      form.append('metadata[orderNumber]', String(orderNumber).slice(0, 64));
+      form.append('metadata[environment]', environment === 'test' ? 'test' : 'production');
       if (typeof customerEmail === 'string' && customerEmail.includes('@')) {
         form.append('customer_email', customerEmail);
       }
-      form.append('success_url', `${origin}?stripe_status=success&order=${encodeURIComponent(orderNumber)}`);
+      form.append('success_url', `${origin}?stripe_status=success&order=${encodeURIComponent(orderNumber)}&session_id={CHECKOUT_SESSION_ID}`);
       form.append('cancel_url', `${origin}?stripe_status=cancelled&order=${encodeURIComponent(orderNumber)}`);
 
       const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
@@ -518,6 +615,47 @@ async function startServer() {
       res.json({ configured: true, sessionId: data.id, checkoutUrl: data.url });
     } catch {
       res.status(500).json({ configured: true, error: 'Failed to communicate with Stripe.' });
+    }
+  });
+
+  // Stripe Session Verification Endpoint
+  app.post('/api/payments/stripe/verify-session', async (req, res) => {
+    const secretKey = process.env.STRIPE_SECRET_KEY?.trim();
+    if (!secretKey) {
+      res.json({ configured: false, verified: false, message: 'Stripe secret key is not configured on the server.' });
+      return;
+    }
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+    if (!/^cs_[A-Za-z0-9_]{8,128}$/.test(sessionId)) {
+      res.status(400).json({ configured: true, verified: false, error: 'Invalid Stripe session identifier.' });
+      return;
+    }
+    try {
+      const stripeRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
+        headers: { Authorization: `Bearer ${secretKey}` },
+      });
+      const data = (await stripeRes.json()) as {
+        id?: string;
+        payment_status?: string;
+        amount_total?: number;
+        currency?: string;
+        metadata?: { orderNumber?: string; environment?: string };
+        error?: { message?: string };
+      };
+      if (!stripeRes.ok) {
+        res.status(502).json({ configured: true, verified: false, error: data.error?.message ?? 'Stripe session lookup failed.' });
+        return;
+      }
+      res.json({
+        configured: true,
+        verified: data.payment_status === 'paid',
+        paymentStatus: data.payment_status ?? 'unpaid',
+        amountTotalAud: roundMoney(Number(data.amount_total ?? 0) / 100),
+        currency: (data.currency ?? 'aud').toUpperCase(),
+        orderNumber: data.metadata?.orderNumber ?? null,
+      });
+    } catch {
+      res.status(500).json({ configured: true, verified: false, error: 'Failed to verify Stripe payment session.' });
     }
   });
 
@@ -674,14 +812,25 @@ async function startServer() {
       }
 
       if (!matchedTable && rawTableNumber) {
-        const listRes = await fetch(`${baseUrl}?pageSize=100`);
-        if (listRes.ok) {
-          const listJson = (await listRes.json()) as {
-            documents?: Array<{ name?: string; fields?: Record<string, Record<string, unknown>> }>;
-          };
+        const queryUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents:runQuery`;
+        const queryRes = await fetch(queryUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            structuredQuery: {
+              from: [{ collectionId: 'tables' }],
+              limit: 100,
+            },
+          }),
+        });
+        if (queryRes.ok) {
+          const queryJson = (await queryRes.json()) as Array<{
+            document?: { name?: string; fields?: Record<string, Record<string, unknown>> };
+          }>;
           const normalizedNeedle = rawTableNumber.replace(/^T/i, '').toLowerCase();
-          for (const d of listJson.documents ?? []) {
-            const parsed = parseFirestoreTableDoc(d);
+          for (const row of queryJson) {
+            if (!row.document) continue;
+            const parsed = parseFirestoreTableDoc(row.document);
             const normalizedNum = parsed.tableNumber.replace(/^T/i, '').toLowerCase();
             if (
               parsed.tableNumber.toLowerCase() === rawTableNumber.toLowerCase() ||

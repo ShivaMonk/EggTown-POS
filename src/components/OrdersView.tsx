@@ -23,6 +23,7 @@ import {
   playOrderAlertChime,
   roundMoney,
 } from '../lib/calculations';
+import { formatUserFriendlyError } from '../lib/firebase';
 import {
   createOrderAtomic,
   issueManagerRefund,
@@ -46,8 +47,9 @@ const STATUS_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   new: ['accepted', 'preparing', 'rejected', 'cancelled'],
   accepted: ['preparing', 'ready', 'cancelled'],
   preparing: ['ready', 'cancelled'],
-  ready: ['collected', 'out_for_delivery', 'completed'],
+  ready: ['collected', 'served', 'out_for_delivery', 'completed'],
   collected: ['completed'],
+  served: ['completed'],
   out_for_delivery: ['completed'],
   completed: [],
   rejected: [],
@@ -109,6 +111,8 @@ export const OrdersView: React.FC = () => {
   const [payMethod, setPayMethod] = useState<PaymentMethod>('eftpos');
   const [payAmount, setPayAmount] = useState('');
   const [payRef, setPayRef] = useState('');
+  const [submittingPayment, setSubmittingPayment] = useState(false);
+  const [payIdemKey, setPayIdemKey] = useState(() => generateId('ordpay'));
 
   // Manager Refund Modal
   const [refundingOrder, setRefundingOrder] = useState<Order | null>(null);
@@ -157,7 +161,7 @@ export const OrdersView: React.FC = () => {
       if (onlyUnassignedDineIn && !isOrderUnassignedDineIn(o)) return false;
       if (statusFilter !== 'all') {
         if (statusFilter === 'cancelled' && !['cancelled', 'rejected'].includes(o.status)) return false;
-        else if (statusFilter === 'completed' && !['completed', 'collected'].includes(o.status)) return false;
+        else if (statusFilter === 'completed' && !['completed', 'collected', 'served'].includes(o.status)) return false;
         else if (statusFilter !== 'cancelled' && statusFilter !== 'completed' && o.status !== statusFilter) return false;
       }
       if (sourceFilter !== 'all' && o.source !== sourceFilter) return false;
@@ -192,7 +196,8 @@ export const OrdersView: React.FC = () => {
   };
 
   const handleRecordPayment = async () => {
-    if (!payingOrder || !userAccount) return;
+    if (!payingOrder || !userAccount || submittingPayment) return;
+    setSubmittingPayment(true);
     try {
       await recordOrderPayment({
         order: payingOrder,
@@ -200,11 +205,19 @@ export const OrdersView: React.FC = () => {
         amount: parseFloat(payAmount) || 0,
         reference: payRef || undefined,
         actor: userAccount,
+        idempotencyKey: payIdemKey,
       });
-      addToast('success', `Recorded ${payMethod} payment on #${payingOrder.orderNumber}.`);
+      setPayIdemKey(generateId('ordpay'));
+      addToast('success', `Recorded ${payMethod.toUpperCase()} payment on #${payingOrder.orderNumber}.`);
       setPayingOrder(null);
+      setPayRef('');
     } catch (err) {
-      addToast('error', err instanceof Error ? err.message : 'Payment failed.');
+      addToast(
+        'error',
+        formatUserFriendlyError(err, 'Unable to record payment. Please check your permissions or try again.')
+      );
+    } finally {
+      setSubmittingPayment(false);
     }
   };
 
@@ -338,7 +351,7 @@ export const OrdersView: React.FC = () => {
   const statusTextColor = (st: OrderStatus) => {
     if (st === 'new') return 'text-amber-700 font-bold';
     if (st === 'preparing' || st === 'accepted') return 'text-blue-700 font-semibold';
-    if (st === 'ready' || st === 'out_for_delivery' || st === 'completed' || st === 'collected')
+    if (st === 'ready' || st === 'out_for_delivery' || st === 'completed' || st === 'collected' || st === 'served')
       return 'text-emerald-700 font-semibold';
     return 'text-red-600 font-semibold';
   };
@@ -820,6 +833,8 @@ export const OrdersView: React.FC = () => {
                   onClick={() => {
                     setPayingOrder(selectedOrder);
                     setPayAmount(getOrderOutstanding(selectedOrder).toFixed(2));
+                    setPayRef('');
+                    setPayIdemKey(generateId('ordpay'));
                   }}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-700"
                 >
@@ -944,15 +959,22 @@ export const OrdersView: React.FC = () => {
               placeholder="EFTPOS / Transaction reference (optional)"
             />
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setPayingOrder(null)} className="rounded-lg border px-4 py-2 text-sm">
+              <button
+                type="button"
+                disabled={submittingPayment}
+                onClick={() => setPayingOrder(null)}
+                className="rounded-lg border px-4 py-2 text-sm disabled:opacity-40"
+              >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={submittingPayment}
                 onClick={handleRecordPayment}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-bold text-white"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-bold text-white disabled:opacity-50"
               >
-                <CheckCircle className="h-4 w-4" /> Confirm Payment
+                <CheckCircle className="h-4 w-4" />
+                {submittingPayment ? 'Recording Payment...' : 'Confirm Payment'}
               </button>
             </div>
           </div>

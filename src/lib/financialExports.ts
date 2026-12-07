@@ -38,6 +38,9 @@ export interface FinancialMetrics {
   netRevenue: number;
   grossProfit: number;
   netOperatingProfit: number;
+  collectedPayments: number;
+  unpaidOrdersCount: number;
+  unpaidOrdersBalance: number;
   profitMarginPct: number | null;
   missingIngredientCosts: boolean;
   missingOperatingExpenses: boolean;
@@ -284,6 +287,8 @@ function buildPnlRows(snapshot: FinancialExportSnapshot): Array<[string, string,
       metrics.profitCalculationIncomplete ? 'Incomplete cost configuration' : 'Gross profit minus operating expenses',
     ],
     ['Profit Margin (%)', 'Ratio', marginText, 'Net operating profit / Net revenue'],
+    ['Collected Payments (Confirmed Tenders)', 'Cash Flow', metrics.collectedPayments, 'Actual settled payments across Cash, EFTPOS, Card, Online & Marketplace'],
+    ['Unpaid / Open Order Balances', 'Receivables', metrics.unpaidOrdersBalance, `${metrics.unpaidOrdersCount} unpaid or partially paid active order(s)`],
     ['GST Credits on Expenses (1B)', 'Tax', metrics.expenseGstCredits, '1/11 on GST-inclusive expenses'],
     ['Estimated Net GST Position (BAS)', 'Tax', metrics.netGstPayable, 'GST collected (1A) minus GST credits (1B)'],
   ];
