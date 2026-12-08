@@ -31,7 +31,11 @@ import {
   printDocumentHtml,
   shouldAutoPrint,
 } from '../lib/printPdfService';
-import { formatSourceLabel, isOrderUnassignedDineIn } from '../lib/tableSessionHelpers';
+import {
+  formatSourceLabel,
+  getActiveKitchenOrders,
+  isOrderUnassignedDineIn,
+} from '../lib/tableSessionHelpers';
 import { Order, OrderStatus } from '../types';
 import { AssignTableModal } from './AssignTableModal';
 import { ReceiptModal } from './ReceiptModal';
@@ -39,6 +43,7 @@ import { ReceiptModal } from './ReceiptModal';
 export const KDSView: React.FC = () => {
   const {
     orders,
+    kitchenTickets,
     recipes,
     ingredients,
     publicSettings,
@@ -69,19 +74,21 @@ export const KDSView: React.FC = () => {
   }, []);
 
   const activeOrders = useMemo(
-    () =>
-      orders
-        .filter((o) => !o.held && ['new', 'accepted', 'preparing', 'ready'].includes(o.status))
-        .sort((a, b) => (a.createdAt?.toMillis?.() ?? 0) - (b.createdAt?.toMillis?.() ?? 0)),
-    [orders]
+    () => getActiveKitchenOrders(orders, kitchenTickets, environment),
+    [orders, kitchenTickets, environment]
   );
 
   const completedOrders = useMemo(
     () =>
       orders
-        .filter((o) => ['completed', 'collected', 'served', 'out_for_delivery'].includes(o.status))
+        .filter(
+          (o) =>
+            !o.held &&
+            (o.environment || 'production') === environment &&
+            ['completed', 'collected', 'served', 'out_for_delivery'].includes(o.status)
+        )
         .slice(0, 20),
-    [orders]
+    [orders, environment]
   );
 
   const unassignedCount = useMemo(

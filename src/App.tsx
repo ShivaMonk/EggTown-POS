@@ -46,6 +46,11 @@ import { StorefrontView } from './components/StorefrontView';
 import { TablesView } from './components/TablesView';
 import { UsersRolesView } from './components/UsersRolesView';
 import { AppProvider, useApp } from './contexts/AppContext';
+import {
+  getActiveDeliveries,
+  getActiveKitchenOrders,
+  getPendingOrders,
+} from './lib/tableSessionHelpers';
 import { AppSection, UserRole } from './types';
 
 interface NavItem {
@@ -126,18 +131,18 @@ function EggTownShell() {
   }, [activeSection, posFullscreen]);
 
   const pendingOrdersCount = useMemo(
-    () => orders.filter((o) => !o.held && ['new', 'accepted', 'preparing'].includes(o.status)).length,
-    [orders]
+    () => getPendingOrders(orders, environment).length,
+    [orders, environment]
   );
 
   const activeKdsCount = useMemo(
-    () => kitchenTickets.filter((k) => ['new', 'accepted', 'preparing', 'ready'].includes(k.status)).length,
-    [kitchenTickets]
+    () => getActiveKitchenOrders(orders, kitchenTickets, environment).length,
+    [orders, kitchenTickets, environment]
   );
 
   const activeDeliveriesCount = useMemo(
-    () => deliveries.filter((d) => ['unassigned', 'assigned', 'picked_up', 'out_for_delivery'].includes(d.status)).length,
-    [deliveries]
+    () => getActiveDeliveries(deliveries, orders, environment).length,
+    [deliveries, orders, environment]
   );
 
   const navItems: NavItem[] = useMemo(
@@ -153,28 +158,28 @@ function EggTownShell() {
         label: 'POS Terminal',
         icon: ShoppingCart,
         roles: ['owner', 'manager', 'cashier'],
-        badge: unassignedDineInCount || undefined,
+        badge: unassignedDineInCount > 0 ? unassignedDineInCount : undefined,
       },
       {
         id: 'orders',
         label: 'Orders',
         icon: ClipboardList,
         roles: ['owner', 'manager', 'cashier', 'accounts'],
-        badge: pendingOrdersCount || undefined,
+        badge: pendingOrdersCount > 0 ? pendingOrdersCount : undefined,
       },
       {
         id: 'kds',
         label: 'Kitchen Display',
         icon: ChefHat,
         roles: ['owner', 'manager', 'cashier', 'kitchen'],
-        badge: activeKdsCount || undefined,
+        badge: activeKdsCount > 0 ? activeKdsCount : undefined,
       },
       {
         id: 'tables',
         label: 'Tables & QR',
         icon: UtensilsCrossed,
         roles: ['owner', 'manager', 'cashier'],
-        badge: unassignedDineInCount || undefined,
+        badge: unassignedDineInCount > 0 ? unassignedDineInCount : undefined,
       },
       {
         id: 'menu',
@@ -187,14 +192,14 @@ function EggTownShell() {
         label: 'Delivery Dispatch',
         icon: Truck,
         roles: ['owner', 'manager', 'cashier'],
-        badge: activeDeliveriesCount || undefined,
+        badge: activeDeliveriesCount > 0 ? activeDeliveriesCount : undefined,
       },
       {
         id: 'driver_portal',
         label: 'DP App (Driver)',
         icon: Truck,
         roles: ['owner', 'manager', 'driver'],
-        badge: activeDeliveriesCount || undefined,
+        badge: activeDeliveriesCount > 0 ? activeDeliveriesCount : undefined,
       },
       {
         id: 'inventory',

@@ -16,11 +16,17 @@ import { cleanPayload } from './src/lib/firestoreOps';
 import { checkHeldOrderDeletable } from './src/lib/heldOrderHelpers';
 import {
   computeTableLiveSummary,
+  getActiveDeliveries,
+  getActiveKitchenOrders,
   getOrderOutstanding,
+  getPendingOrders,
+  getUnassignedDineInOrders,
+  isDeliveryActive,
+  isOrderActiveInKitchen,
   isOrderLiveActive,
   isOrderUnassignedDineIn,
 } from './src/lib/tableSessionHelpers';
-import { DiningTable, KitchenTicket, Order, TableSession } from './src/types';
+import { DeliveryAssignment, DiningTable, KitchenTicket, Order, TableSession } from './src/types';
 
 export interface DirtyDozenCase {
   id: number;
@@ -1514,7 +1520,197 @@ function runSuite() {
   );
   passed++;
 
-  console.log(`ALL ${passed} TABLE ALLOCATION + PAYMENT + RECALL + 8-ROLE RBAC + ISOLATION TEST SUITES PASSED`);
+  // =========================================================================
+  // 31. KITCHEN DISPLAY & SIDEBAR NOTIFICATION COUNTER LIFECYCLE SUITE
+  // =========================================================================
+  // Case A: Existing Order #ET-34570 is served/collected/completed, even if a legacy kitchen_ticket remained 'ready'
+  const et34570ServedOrder: Order = {
+    ...(et34570Before as Order),
+    id: 'ord_mxd6eci2_cc3lbe',
+    orderNumber: 'ET-34570',
+    environment: 'production',
+    status: 'collected',
+    held: false,
+  };
+  const staleKdsForEt34570: KitchenTicket = {
+    id: 'kds_ord_mxd6eci2_cc3lbe',
+    orderId: 'ord_mxd6eci2_cc3lbe',
+    orderNumber: 'ET-34570',
+    environment: 'production',
+    status: 'ready',
+    items: [],
+  };
+
+  assert(
+    !isOrderActiveInKitchen(et34570ServedOrder, [staleKdsForEt34570]),
+    'Served/collected order #ET-34570 is NOT counted as an active kitchen order even if a stale kitchen_ticket doc existed'
+  );
+  assert(
+    getActiveKitchenOrders([et34570ServedOrder], [staleKdsForEt34570], 'production').length === 0,
+    'When Active Tickets is 0, Kitchen Display sidebar notification count is 0 (badge hidden)'
+  );
+
+  // Case B: Comprehensive inclusion (new, accepted, preparing, ready) and exclusion (served, collected, completed, cancelled, rejected, refunded, held, archived)
+  const makeTestOrder = (id: string, status: Order['status'], overrides: Partial<Order> = {}): Order => ({
+    ...(et34570Before as Order),
+    id,
+    orderNumber: `ET-${id.toUpperCase()}`,
+    environment: 'production',
+    status,
+    held: false,
+    ...overrides,
+  });
+
+  const sampleOrders: Order[] = [
+    makeTestOrder('o_new', 'new'),
+    makeTestOrder('o_acc', 'accepted'),
+    makeTestOrder('o_prep', 'preparing'),
+    makeTestOrder('o_ready', 'ready'),
+    makeTestOrder('o_served', 'served'),
+    makeTestOrder('o_coll', 'collected'),
+    makeTestOrder('o_comp', 'completed'),
+    makeTestOrder('o_ofd', 'out_for_delivery'),
+    makeTestOrder('o_canc', 'cancelled'),
+    makeTestOrder('o_rej', 'rejected'),
+    makeTestOrder('o_ref', 'refunded'),
+    makeTestOrder('o_held', 'new', { held: true, heldStatus: 'held' }),
+    makeTestOrder('o_resumed', 'new', { held: true, heldStatus: 'resumed' }),
+    makeTestOrder('o_arch_order', 'ready', { archived: true } as unknown as Partial<Order>),
+    makeTestOrder('o_arch_ticket', 'preparing'),
+    // Duplicate of o_new to test deduplication
+    makeTestOrder('o_new', 'new'),
+    // Test environment order to verify Production vs Test isolation
+    makeTestOrder('o_test_env', 'new', { environment: 'test' }),
+  ];
+
+  const sampleTickets: KitchenTicket[] = [
+    {
+      id: 'kds_o_arch_ticket',
+      orderId: 'o_arch_ticket',
+      orderNumber: 'ET-O_ARCH_TICKET',
+      environment: 'production',
+      status: 'preparing',
+      items: [],
+      archived: true,
+    } as unknown as KitchenTicket,
+  ];
+
+  const activeProdKitchen = getActiveKitchenOrders(sampleOrders, sampleTickets, 'production');
+  assert(
+    activeProdKitchen.length === 4 &&
+      activeProdKitchen.map((o) => o.id).join(',') === 'o_new,o_acc,o_prep,o_ready',
+    'Kitchen Display counts only unique non-held, non-archived new/accepted/preparing/ready orders in the active environment'
+  );
+
+  const activeTestKitchen = getActiveKitchenOrders(sampleOrders, sampleTickets, 'test');
+  assert(
+    activeTestKitchen.length === 1 && activeTestKitchen[0].id === 'o_test_env',
+    'Production and Test kitchen notification counts are completely isolated'
+  );
+
+  // Case C: Lifecycle transitions: Ready -> Served/Completed/Cancelled clears count; Recall to Preparing increments count
+  const lifecycleOrder = makeTestOrder('o_life', 'ready');
+  assert(
+    getActiveKitchenOrders([lifecycleOrder], [], 'production').length === 1,
+    'Ready order awaiting service is counted in Active Tickets and sidebar badge (1)'
+  );
+  const servedLifecycleOrder: Order = { ...lifecycleOrder, status: 'served' };
+  assert(
+    getActiveKitchenOrders([servedLifecycleOrder], [], 'production').length === 0,
+    'Serving the order immediately clears the Kitchen Display count to 0'
+  );
+  const completedLifecycleOrder: Order = { ...lifecycleOrder, status: 'completed' };
+  assert(
+    getActiveKitchenOrders([completedLifecycleOrder], [], 'production').length === 0,
+    'Completing the order keeps the Kitchen Display count at 0'
+  );
+  const recalledLifecycleOrder: Order = { ...completedLifecycleOrder, status: 'preparing' };
+  assert(
+    getActiveKitchenOrders([recalledLifecycleOrder], [], 'production').length === 1,
+    'Recalling a completed order back to Preparing immediately increases the active ticket count to 1'
+  );
+
+  // Case D: Cross-module sidebar notification counts (Orders, POS Terminal, Tables & QR, Delivery Dispatch)
+  const pendingProdOrders = getPendingOrders(
+    sampleOrders.filter((o) => o.id !== 'o_arch_ticket'),
+    'production'
+  );
+  assert(
+    pendingProdOrders.length === 3 &&
+      pendingProdOrders.map((o) => o.id).join(',') === 'o_new,o_acc,o_prep',
+    'Orders sidebar badge counts unique non-held new, accepted, and preparing orders in the current environment'
+  );
+
+  const unassignedDineInOrders = getUnassignedDineInOrders(
+    [
+      makeTestOrder('o_unassigned_1', 'served', {
+        orderType: 'dine_in',
+        tableId: undefined,
+        tableNumber: undefined,
+        allocationStatus: 'unassigned',
+        total: 9.99,
+        paidAmount: 0,
+      }),
+      makeTestOrder('o_assigned_2', 'served', {
+        orderType: 'dine_in',
+        tableId: 'tbl_2',
+        tableNumber: '2',
+        allocationStatus: 'assigned',
+        total: 9.99,
+        paidAmount: 0,
+      }),
+      makeTestOrder('o_completed_paid', 'completed', {
+        orderType: 'dine_in',
+        tableId: undefined,
+        tableNumber: undefined,
+        allocationStatus: 'unassigned',
+        total: 9.99,
+        paidAmount: 9.99,
+      }),
+    ],
+    'production'
+  );
+  assert(
+    unassignedDineInOrders.length === 1 && unassignedDineInOrders[0].id === 'o_unassigned_1',
+    'POS Terminal & Tables & QR badges count only genuinely unassigned active dine-in orders'
+  );
+
+  const sampleDeliveries: DeliveryAssignment[] = [
+    {
+      id: 'del_active',
+      orderId: 'o_prep',
+      orderNumber: 'ET-O_PREP',
+      environment: 'production',
+      deliveryAddress: '123 Main St',
+      status: 'unassigned',
+    },
+    {
+      id: 'del_cancelled_parent',
+      orderId: 'o_canc',
+      orderNumber: 'ET-O_CANC',
+      environment: 'production',
+      deliveryAddress: '123 Main St',
+      status: 'unassigned',
+    },
+    {
+      id: 'del_completed_parent',
+      orderId: 'o_comp',
+      orderNumber: 'ET-O_COMP',
+      environment: 'production',
+      deliveryAddress: '123 Main St',
+      status: 'out_for_delivery',
+    },
+  ];
+  const activeDeliveries = getActiveDeliveries(sampleDeliveries, sampleOrders, 'production');
+  assert(
+    activeDeliveries.length === 1 &&
+      activeDeliveries[0].id === 'del_active' &&
+      !isDeliveryActive(sampleDeliveries[1], sampleOrders, 'production'),
+    'Delivery Dispatch badge excludes deliveries whose parent order is cancelled or completed'
+  );
+  passed++;
+
+  console.log(`ALL ${passed} TABLE ALLOCATION + PAYMENT + RECALL + NOTIFICATION LIFECYCLE + 8-ROLE RBAC TEST SUITES PASSED`);
 }
 
 if (typeof process !== 'undefined' && process.argv?.[1]?.includes('firestore.rules.test.ts')) {

@@ -10,6 +10,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
 } from 'firebase/firestore';
 import {
@@ -54,7 +55,11 @@ import {
   UserAccount,
   UserRole,
 } from '../types';
-import { isOrderUnassignedDineIn } from '../lib/tableSessionHelpers';
+import {
+  getUnassignedDineInOrders,
+  isOrderActiveInKitchen,
+  isOrderUnassignedDineIn,
+} from '../lib/tableSessionHelpers';
 
 export interface ToastMessage {
   id: string;
@@ -781,16 +786,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       );
     }
 
-    // 8. Notifications for any staff
+    // 8. Notifications for any staff (strictly scoped by environment and deduplicated per order)
     if (staffRole) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'notifications'), limit(60)),
+          query(collection(db, 'notifications'), limit(100)),
           (snap) => {
-            const list = snap.docs
+            const rawList = snap.docs
               .map((d) => ({ id: d.id, ...(d.data() as Omit<NotificationItem, 'id'>) }))
+              .filter((n) => (n.environment || 'production') === environment)
               .sort((a, b) => (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0));
-            setNotifications(list);
+
+            const seenOrderKeys = new Set<string>();
+            const dedupedList: NotificationItem[] = [];
+            for (const notif of rawList) {
+              if (notif.orderId) {
+                const dedupKey = `${notif.orderId}::${notif.targetRole || ''}::${notif.type || ''}`;
+                if (seenOrderKeys.has(dedupKey)) {
+                  continue;
+                }
+                seenOrderKeys.add(dedupKey);
+              }
+              dedupedList.push(notif);
+            }
+            setNotifications(dedupedList);
           },
           (err) => handleFirestoreError(err, OperationType.LIST, 'notifications')
         )
@@ -799,6 +818,114 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     return () => unsubs.forEach((u) => u());
   }, [authReady, uid, emailVerified, userRole, userStatus, environment]);
+
+  // Real-time reconciliation of stale kitchen_tickets and stale unread notifications
+  // (e.g. Order #ET-34570 or legacy served/completed/cancelled orders whose kitchen_tickets or notifications remained active)
+  // Updates status / read state in place without ever deleting historical orders.
+  const reconciledRecordIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!authReady || !uid || !isAnyStaff) return;
+    if (orders.length === 0) return;
+
+    const orderById = new Map<string, Order>();
+    const orderByNumber = new Map<string, Order>();
+    for (const order of orders) {
+      if ((order.environment || 'production') !== environment) continue;
+      orderById.set(order.id, order);
+      if (order.orderNumber) {
+        orderByNumber.set(String(order.orderNumber).trim().toUpperCase(), order);
+      }
+    }
+
+    // 1. Reconcile any kitchen_tickets document that is still active in Firestore while its parent order is served, collected, completed, cancelled, rejected, refunded, or held
+    if (isPosStaff || isKitchenStaff) {
+      for (const ticket of kitchenTickets) {
+        if ((ticket.environment || 'production') !== environment) continue;
+        if (!['new', 'accepted', 'preparing', 'ready'].includes(ticket.status)) continue;
+
+        const targetOrderId = ticket.orderId || ticket.id.replace(/^kds_/, '');
+        const parentOrder =
+          orderById.get(targetOrderId) ||
+          (ticket.orderNumber ? orderByNumber.get(String(ticket.orderNumber).trim().toUpperCase()) : undefined);
+
+        if (!parentOrder) continue;
+        if (isOrderActiveInKitchen(parentOrder, kitchenTickets)) continue;
+
+        const targetKdsStatus: KitchenTicket['status'] = ['cancelled', 'rejected', 'refunded'].includes(
+          parentOrder.status
+        )
+          ? 'cancelled'
+          : ['served', 'collected'].includes(parentOrder.status)
+          ? 'served'
+          : 'completed';
+
+        const reconcileKey = `kds_reconcile:${ticket.id}:${targetKdsStatus}`;
+        if (reconciledRecordIdsRef.current.has(reconcileKey)) continue;
+        reconciledRecordIdsRef.current.add(reconcileKey);
+
+        updateDoc(doc(db, 'kitchen_tickets', ticket.id), {
+          status: targetKdsStatus,
+          completedAt: new Date().toISOString(),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {
+          reconciledRecordIdsRef.current.delete(reconcileKey);
+        });
+      }
+    }
+
+    // 2. Reconcile any unread notifications for orders that are already served, completed, cancelled, or assigned to a table
+    for (const notif of notifications) {
+      if (notif.read) continue;
+      if ((notif.environment || 'production') !== environment) continue;
+
+      let linkedOrder: Order | undefined = notif.orderId ? orderById.get(notif.orderId) : undefined;
+      if (!linkedOrder) {
+        const match = `${notif.title || ''} ${notif.message || ''}`.match(/#(ET-[A-Z0-9-]+|[A-Z0-9-]{4,})/i);
+        if (match && match[1]) {
+          linkedOrder = orderByNumber.get(match[1].toUpperCase());
+        }
+      }
+      if (!linkedOrder) continue;
+
+      const isKitchenNotif =
+        notif.targetRole === 'kitchen' ||
+        notif.linkTab === 'kds' ||
+        (notif.type === 'order' && notif.targetRole === 'kitchen');
+      const isAllocationNotif =
+        notif.type === 'task' ||
+        /table allocation required|unassigned table/i.test(`${notif.title || ''} ${notif.message || ''}`);
+
+      const shouldClearKitchenNotif =
+        isKitchenNotif && !isOrderActiveInKitchen(linkedOrder, kitchenTickets);
+      const shouldClearAllocationNotif =
+        isAllocationNotif && !isOrderUnassignedDineIn(linkedOrder);
+      const shouldClearTerminalOrderNotif = ['completed', 'cancelled', 'rejected', 'refunded'].includes(
+        linkedOrder.status
+      );
+
+      if (shouldClearKitchenNotif || shouldClearAllocationNotif || shouldClearTerminalOrderNotif) {
+        const notifKey = `notif_reconcile:${notif.id}`;
+        if (reconciledRecordIdsRef.current.has(notifKey)) continue;
+        reconciledRecordIdsRef.current.add(notifKey);
+
+        updateDoc(doc(db, 'notifications', notif.id), {
+          read: true,
+        }).catch(() => {
+          reconciledRecordIdsRef.current.delete(notifKey);
+        });
+      }
+    }
+  }, [
+    authReady,
+    uid,
+    isAnyStaff,
+    isPosStaff,
+    isKitchenStaff,
+    orders,
+    kitchenTickets,
+    notifications,
+    environment,
+  ]);
 
   const signInWithGoogle = useCallback(async () => {
     try {
@@ -824,8 +951,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const unassignedDineInCount = useMemo(
-    () => orders.filter((o) => isOrderUnassignedDineIn(o)).length,
-    [orders]
+    () => getUnassignedDineInOrders(orders, environment).length,
+    [orders, environment]
   );
 
   const value: AppContextValue = {

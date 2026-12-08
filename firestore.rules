@@ -611,12 +611,12 @@ service cloud.firestore {
 
     function isValidKitchenTicketStatusUpdate(data) {
       return (!('status' in data) || (data.status is string && data.status.size() <= 20 && data.status in ['new', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled'])) &&
-        (!('items' in data) || data.items == null || (data.items is list && data.items.size() <= 200)) &&
-        isOptStr(data, 'allergyAlerts', 300) &&
-        isOptNum(data, 'estimatedMins') &&
-        isOptTsOrStr(data, 'startedAt', 60) &&
-        isOptTsOrStr(data, 'readyAt', 60) &&
-        isOptTsOrStr(data, 'completedAt', 60) &&
+        (!('items' in incoming().diff(existing()).affectedKeys()) || !('items' in data) || data.items == null || (data.items is list && data.items.size() <= 200)) &&
+        (!('allergyAlerts' in incoming().diff(existing()).affectedKeys()) || isOptStr(data, 'allergyAlerts', 300)) &&
+        (!('estimatedMins' in incoming().diff(existing()).affectedKeys()) || isOptNum(data, 'estimatedMins')) &&
+        (!('startedAt' in incoming().diff(existing()).affectedKeys()) || isOptTsOrStr(data, 'startedAt', 60)) &&
+        (!('readyAt' in incoming().diff(existing()).affectedKeys()) || isOptTsOrStr(data, 'readyAt', 60)) &&
+        (!('completedAt' in incoming().diff(existing()).affectedKeys()) || isOptTsOrStr(data, 'completedAt', 60)) &&
         data.updatedAt is timestamp;
     }
 
@@ -1453,10 +1453,19 @@ service cloud.firestore {
       allow create: if isValidId(notificationId) && isValidNotification(incoming()) &&
         (isAnyStaff() || isVerified()) &&
         incoming().createdAt == request.time;
-      allow update: if isValidId(notificationId) && isValidNotification(incoming()) &&
+      allow update: if isValidId(notificationId) &&
         isAnyStaff() &&
-        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+        (
+          (
+            incoming().read is bool &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['read'])
+          ) ||
+          (
+            isValidNotification(incoming()) &&
+            (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt || incoming().createdAt == request.time) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['read', 'title', 'message', 'linkTab', 'createdAt'])
+          )
+        );
       allow delete: if isValidId(notificationId) && isManagerOrAdmin();
     }
 

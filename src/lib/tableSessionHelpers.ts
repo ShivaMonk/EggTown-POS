@@ -1,15 +1,36 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
+  AppEnvironment,
+  DeliveryAssignment,
   DiningTable,
+  KitchenTicket,
   Order,
   OrderItem,
+  OrderStatus,
   PaymentRecord,
   RestaurantSettings,
   TableSession,
   TableStatus,
 } from '../types';
 import { formatAUD, formatBrisbaneDateTime, roundMoney } from './calculations';
+
+export const ACTIVE_KITCHEN_ORDER_STATUSES: readonly OrderStatus[] = [
+  'new',
+  'accepted',
+  'preparing',
+  'ready',
+] as const;
+
+export const TERMINAL_OR_RESOLVED_KITCHEN_ORDER_STATUSES: readonly OrderStatus[] = [
+  'served',
+  'collected',
+  'completed',
+  'out_for_delivery',
+  'cancelled',
+  'rejected',
+  'refunded',
+] as const;
 
 export interface TableStatusStyle {
   label: string;
@@ -92,14 +113,179 @@ export function isOrderCancelledOrVoid(order: Order): boolean {
   return ['cancelled', 'rejected', 'refunded'].includes(order.status);
 }
 
+/**
+ * Determines whether an order is currently an active kitchen ticket requiring attention.
+ * Shared by both Kitchen Display `Active Tickets` and the sidebar `Kitchen Display` notification badge.
+ * Only counts `new`, `accepted`, `preparing`, and `ready` orders awaiting service.
+ * Excludes served, collected, completed, out_for_delivery, cancelled, rejected, refunded, held draft,
+ * and archived orders or tickets.
+ */
+export function isOrderActiveInKitchen(
+  order: Order | null | undefined,
+  kitchenTickets?: KitchenTicket[]
+): boolean {
+  if (!order) return false;
+  if (order.held === true || order.heldStatus === 'held' || order.heldStatus === 'resumed') {
+    return false;
+  }
+  if ((order as { archived?: boolean }).archived === true) {
+    return false;
+  }
+  if (
+    isOrderCancelledOrVoid(order) ||
+    (TERMINAL_OR_RESOLVED_KITCHEN_ORDER_STATUSES as readonly string[]).includes(order.status)
+  ) {
+    return false;
+  }
+  if (!(ACTIVE_KITCHEN_ORDER_STATUSES as readonly string[]).includes(order.status)) {
+    return false;
+  }
+  if (order.id && Array.isArray(kitchenTickets) && kitchenTickets.length > 0) {
+    const linkedTicket = kitchenTickets.find(
+      (k) => k.orderId === order.id || k.id === `kds_${order.id}`
+    );
+    if (linkedTicket && (linkedTicket as { archived?: boolean }).archived === true) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns the deduplicated, environment-isolated list of active kitchen orders sorted oldest-first.
+ * Used identically by KDSView (`Active Tickets`) and App sidebar (`activeKdsCount`).
+ */
+export function getActiveKitchenOrders(
+  orders: Order[],
+  kitchenTickets?: KitchenTicket[],
+  environment?: AppEnvironment
+): Order[] {
+  const uniqueById = new Map<string, Order>();
+  for (const order of orders) {
+    if (!order) continue;
+    const key = order.id || order.orderNumber || order.idempotencyKey || '';
+    if (!key) continue;
+    const orderEnv: AppEnvironment = order.environment === 'test' ? 'test' : 'production';
+    if (environment && orderEnv !== environment) continue;
+    if (!isOrderActiveInKitchen(order, kitchenTickets)) continue;
+    if (!uniqueById.has(key)) {
+      uniqueById.set(key, order);
+    }
+  }
+  return Array.from(uniqueById.values()).sort(
+    (a, b) => (a.createdAt?.toMillis?.() ?? 0) - (b.createdAt?.toMillis?.() ?? 0)
+  );
+}
+
+/**
+ * Returns the deduplicated, environment-isolated list of active pending orders (`new`, `accepted`, `preparing`)
+ * for the Orders sidebar notification badge.
+ */
+export function getPendingOrders(orders: Order[], environment?: AppEnvironment): Order[] {
+  const uniqueById = new Map<string, Order>();
+  for (const order of orders) {
+    if (!order) continue;
+    const key = order.id || order.orderNumber || order.idempotencyKey || '';
+    if (!key) continue;
+    const orderEnv: AppEnvironment = order.environment === 'test' ? 'test' : 'production';
+    if (environment && orderEnv !== environment) continue;
+    if (order.held === true || order.heldStatus === 'held' || order.heldStatus === 'resumed') continue;
+    if ((order as { archived?: boolean }).archived === true) continue;
+    if (!['new', 'accepted', 'preparing'].includes(order.status)) continue;
+    if (!uniqueById.has(key)) {
+      uniqueById.set(key, order);
+    }
+  }
+  return Array.from(uniqueById.values());
+}
+
 export function isOrderUnassignedDineIn(order: Order): boolean {
+  if (!order) return false;
   if (order.orderType !== 'dine_in') return false;
-  if (order.held) return false;
+  if (order.held === true || order.heldStatus === 'held' || order.heldStatus === 'resumed') return false;
+  if ((order as { archived?: boolean }).archived === true) return false;
   if (isOrderCancelledOrVoid(order)) return false;
   if (order.status === 'completed' && getOrderOutstanding(order) <= 0) return false;
   const hasTableId = Boolean(String(order.tableId || '').trim());
   const hasTableNum = Boolean(String(order.tableNumber || '').trim());
   return !hasTableId && (!hasTableNum || order.allocationStatus === 'unassigned');
+}
+
+/**
+ * Returns the deduplicated, environment-isolated list of unassigned dine-in orders
+ * for the POS Terminal and Tables & QR sidebar notification badges.
+ */
+export function getUnassignedDineInOrders(
+  orders: Order[],
+  environment?: AppEnvironment
+): Order[] {
+  const uniqueById = new Map<string, Order>();
+  for (const order of orders) {
+    if (!order) continue;
+    const key = order.id || order.orderNumber || order.idempotencyKey || '';
+    if (!key) continue;
+    const orderEnv: AppEnvironment = order.environment === 'test' ? 'test' : 'production';
+    if (environment && orderEnv !== environment) continue;
+    if (!isOrderUnassignedDineIn(order)) continue;
+    if (!uniqueById.has(key)) {
+      uniqueById.set(key, order);
+    }
+  }
+  return Array.from(uniqueById.values());
+}
+
+/**
+ * Determines whether a delivery assignment is active, excluding deliveries whose linked parent order
+ * is held, cancelled, rejected, refunded, served, collected, or completed.
+ */
+export function isDeliveryActive(
+  delivery: DeliveryAssignment | null | undefined,
+  orders: Order[] = [],
+  environment?: AppEnvironment
+): boolean {
+  if (!delivery || !delivery.id) return false;
+  const delEnv: AppEnvironment = delivery.environment === 'test' ? 'test' : 'production';
+  if (environment && delEnv !== environment) return false;
+  if ((delivery as { archived?: boolean }).archived === true) return false;
+  if (!['unassigned', 'assigned', 'picked_up', 'out_for_delivery'].includes(delivery.status)) {
+    return false;
+  }
+  if (delivery.orderId && orders.length > 0) {
+    const parentOrder = orders.find((o) => o.id === delivery.orderId);
+    if (parentOrder) {
+      if (
+        parentOrder.held === true ||
+        parentOrder.heldStatus === 'held' ||
+        parentOrder.heldStatus === 'resumed' ||
+        ['completed', 'collected', 'served', 'cancelled', 'rejected', 'refunded'].includes(
+          parentOrder.status
+        )
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns the deduplicated, environment-isolated list of active deliveries
+ * for the Delivery Dispatch and DP App sidebar notification badges.
+ */
+export function getActiveDeliveries(
+  deliveries: DeliveryAssignment[],
+  orders: Order[] = [],
+  environment?: AppEnvironment
+): DeliveryAssignment[] {
+  const uniqueByOrderKey = new Map<string, DeliveryAssignment>();
+  for (const delivery of deliveries) {
+    if (!isDeliveryActive(delivery, orders, environment)) continue;
+    const key = delivery.orderId || delivery.id;
+    if (!uniqueByOrderKey.has(key)) {
+      uniqueByOrderKey.set(key, delivery);
+    }
+  }
+  return Array.from(uniqueByOrderKey.values());
 }
 
 export function getOrderOutstanding(order: Order): number {

@@ -576,10 +576,10 @@ export async function createOrderAtomic(params: {
     );
   }
 
-  // Operational notification for kitchen (only for submitted orders)
+  // Operational notification for kitchen (only for submitted orders; deterministic ID prevents duplicates)
   if (!params.held) {
     batch.set(
-      doc(db, 'notifications', generateId('notif')),
+      doc(db, 'notifications', `notif_kds_${orderId}`),
       cleanPayload({
         targetRole: 'kitchen',
         orderId,
@@ -600,10 +600,10 @@ export async function createOrderAtomic(params: {
     );
   }
 
-  // Additional urgent staff notification when Website Dine-In has NO table assigned
+  // Additional urgent staff notification when Website Dine-In has NO table assigned (deterministic ID prevents duplicates)
   if (allocationStatus === 'unassigned' && !params.held) {
     batch.set(
-      doc(db, 'notifications', generateId('notif')),
+      doc(db, 'notifications', `notif_alloc_${orderId}`),
       cleanPayload({
         targetRole: 'cashier',
         orderId,
@@ -692,7 +692,7 @@ async function dismissSettledOrderNotifications(
     const notifQ = query(
       collection(db, 'notifications'),
       where('read', '==', false),
-      limit(40)
+      limit(60)
     );
     const notifSnap = await getDocs(notifQ);
     const idSet = new Set(settledOrderIds);
@@ -707,7 +707,9 @@ async function dismissSettledOrderNotifications(
       if (!matchesOrder) return false;
       return (
         data.type === 'task' ||
-        /unpaid|payment|allocation|table/i.test(`${title} ${msg}`)
+        data.targetRole === 'kitchen' ||
+        data.linkTab === 'kds' ||
+        /unpaid|payment|allocation|table|order/i.test(`${title} ${msg}`)
       );
     });
     if (toClear.length > 0) {
@@ -2094,8 +2096,8 @@ export async function updateOrderStatusSynced(params: {
     accepted: 'accepted',
     preparing: 'preparing',
     ready: 'ready',
-    collected: 'completed',
-    served: 'completed',
+    collected: 'served',
+    served: 'served',
     out_for_delivery: 'completed',
     completed: 'completed',
     rejected: 'cancelled',
@@ -2103,20 +2105,52 @@ export async function updateOrderStatusSynced(params: {
     refunded: 'cancelled',
   };
 
+  const isResolvedOrTerminalKitchenStatus = [
+    'collected',
+    'served',
+    'out_for_delivery',
+    'completed',
+    'rejected',
+    'cancelled',
+    'refunded',
+  ].includes(nextStatus);
+
   try {
-    const kdsSnap = await getDoc(doc(db, 'kitchen_tickets', `kds_${order.id}`));
+    const kdsRef = doc(db, 'kitchen_tickets', `kds_${order.id}`);
+    const kdsSnap = await getDoc(kdsRef);
     if (kdsSnap.exists()) {
-      batch.update(doc(db, 'kitchen_tickets', `kds_${order.id}`), {
-        status: kdsStatusMap[nextStatus],
-        updatedAt: serverTimestamp(),
-      });
+      batch.update(
+        kdsRef,
+        cleanPayload({
+          status: kdsStatusMap[nextStatus],
+          readyAt: nextStatus === 'ready' ? nowIso : undefined,
+          completedAt: isResolvedOrTerminalKitchenStatus ? nowIso : undefined,
+          updatedAt: serverTimestamp(),
+        })
+      );
     }
   } catch {
     // Non-blocking if KDS ticket does not exist
   }
 
+  // Sync Delivery record if order is cancelled, rejected, refunded, or completed
+  if (['cancelled', 'rejected', 'refunded', 'completed'].includes(nextStatus)) {
+    try {
+      const delRef = doc(db, 'deliveries', `del_${order.id}`);
+      const delSnap = await getDoc(delRef);
+      if (delSnap.exists()) {
+        batch.update(delRef, {
+          status: nextStatus === 'completed' ? 'delivered' : 'failed',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Non-blocking if delivery doc does not exist
+    }
+  }
+
   // IMPORTANT: Kitchen completion MUST NEVER prematurely close or free a dine-in table!
-  // Table closure is strictly managed via closeTableSessionAtomic after payment verification.
+  // Table closure is strictly managed via closeTableSessionAtomic / executeAtomicPaymentSettlement after full payment verification.
 
   // Automatic BOM inventory deduction with duplicate-prevention guard
   let deductedCount = 0;
@@ -2170,6 +2204,58 @@ export async function updateOrderStatusSynced(params: {
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
+  }
+
+  // Automatically clear the corresponding kitchen notification when an order is served, completed, or cancelled
+  if (isResolvedOrTerminalKitchenStatus) {
+    try {
+      const clearNotifBatch = writeBatch(db);
+      let notifUpdates = 0;
+
+      const detKdsNotifRef = doc(db, 'notifications', `notif_kds_${order.id}`);
+      const detKdsSnap = await getDoc(detKdsNotifRef);
+      if (detKdsSnap.exists() && detKdsSnap.data().read !== true) {
+        clearNotifBatch.update(detKdsNotifRef, { read: true });
+        notifUpdates++;
+      }
+
+      if (['cancelled', 'rejected', 'refunded', 'completed'].includes(nextStatus)) {
+        const detAllocNotifRef = doc(db, 'notifications', `notif_alloc_${order.id}`);
+        const detAllocSnap = await getDoc(detAllocNotifRef);
+        if (detAllocSnap.exists() && detAllocSnap.data().read !== true) {
+          clearNotifBatch.update(detAllocNotifRef, { read: true });
+          notifUpdates++;
+        }
+      }
+
+      const unreadSnap = await getDocs(
+        query(collection(db, 'notifications'), where('read', '==', false), limit(60))
+      );
+      const orderToken = order.orderNumber ? `#${order.orderNumber}` : '';
+      for (const nDoc of unreadSnap.docs) {
+        const nData = nDoc.data() as Record<string, unknown>;
+        const title = String(nData.title || '');
+        const message = String(nData.message || '');
+        const matchesOrder =
+          nData.orderId === order.id ||
+          (orderToken && (title.includes(orderToken) || message.includes(orderToken)));
+        if (!matchesOrder) continue;
+
+        const isKitchenNotif =
+          nData.targetRole === 'kitchen' || nData.linkTab === 'kds' || nData.type === 'order';
+        const isTerminalClear = ['cancelled', 'rejected', 'refunded', 'completed'].includes(nextStatus);
+        if (isKitchenNotif || isTerminalClear) {
+          clearNotifBatch.update(nDoc.ref, { read: true });
+          notifUpdates++;
+        }
+      }
+
+      if (notifUpdates > 0) {
+        await clearNotifBatch.commit();
+      }
+    } catch {
+      // Non-blocking notification cleanup
+    }
   }
 
   return { deductedCount };
@@ -2299,6 +2385,27 @@ export async function recallKitchenOrderAtomic(params: {
           completedAt: deleteField(),
           updatedAt: serverTimestamp(),
         });
+      } else {
+        tx.set(
+          kdsRef,
+          cleanPayload({
+            orderId: order.id,
+            orderNumber: recalledOrderNumber,
+            environment: recalledEnv,
+            source: liveOrder.source || 'pos',
+            orderType: liveOrder.orderType || 'dine_in',
+            tableId: liveOrder.tableId || undefined,
+            tableNumber: liveOrder.tableNumber || undefined,
+            tableSessionId: liveOrder.tableSessionId || undefined,
+            allocationStatus: liveOrder.allocationStatus || undefined,
+            status: 'preparing',
+            items: resetOrderItems,
+            estimatedMins: liveOrder.prepTimeMins ?? 18,
+            startedAt: nowIso,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        );
       }
     });
   } catch (error) {
@@ -2309,6 +2416,26 @@ export async function recallKitchenOrderAtomic(params: {
       throw error;
     }
     handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
+  }
+
+  // Re-activate or create the deterministic kitchen notification for the recalled order
+  try {
+    await setDoc(
+      doc(db, 'notifications', `notif_kds_${order.id}`),
+      cleanPayload({
+        targetRole: 'kitchen',
+        orderId: order.id,
+        environment: recalledEnv,
+        title: `Order #${recalledOrderNumber} Recalled to Preparing`.slice(0, 140),
+        message: `${order.items.length} item(s) recalled to active kitchen pass by ${actorName}.`.slice(0, 400),
+        type: 'order',
+        read: false,
+        linkTab: 'kds',
+        createdAt: serverTimestamp(),
+      })
+    );
+  } catch {
+    // Non-blocking notification update
   }
 
   await logAudit({
@@ -3366,7 +3493,7 @@ export async function addItemsToTableSessionAtomic(params: {
       );
     }
     batch.set(
-      doc(db, 'notifications', generateId('notif')),
+      doc(db, 'notifications', `notif_kds_${orderId}`),
       cleanPayload({
         targetRole: 'kitchen',
         orderId,
@@ -4724,7 +4851,7 @@ export async function submitResumedOrderAtomic(params: {
   }
 
   batch.set(
-    doc(db, 'notifications', generateId('notif')),
+    doc(db, 'notifications', `notif_kds_${params.orderId}`),
     cleanPayload({
       targetRole: 'kitchen',
       orderId: params.orderId,
