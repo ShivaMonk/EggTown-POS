@@ -337,11 +337,17 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isOptNumNonNegOrUnchanged(data, key) {
+      return (key in existing() && data[key] == existing()[key]) || isOptNumNonNeg(data, key);
+    }
+
     function isValidOrderTableAllocationUpdate(data) {
       return isOptStr(data, 'tableId', 64) &&
         isOptStr(data, 'tableNumber', 32) &&
         isOptStr(data, 'tableSessionId', 128) &&
+        (!('status' in data) || data.status == null || (data.status is string && data.status.size() <= 24 && data.status in ['new', 'accepted', 'preparing', 'ready', 'collected', 'served', 'out_for_delivery', 'completed'])) &&
         (!('allocationStatus' in data) || data.allocationStatus == null || (data.allocationStatus is string && data.allocationStatus.size() <= 24 && data.allocationStatus in ['unassigned', 'assigned', 'qr_assigned', 'not_applicable'])) &&
+        (!('paymentStatus' in data) || data.paymentStatus == null || (data.paymentStatus is string && data.paymentStatus.size() <= 24 && data.paymentStatus in ['unpaid', 'pending', 'partially_paid', 'paid', 'partially_refunded', 'refunded'])) &&
         isOptStr(data, 'allocatedByUid', 128) &&
         isOptStr(data, 'allocatedByName', 120) &&
         isOptTsOrStr(data, 'allocatedAt', 60) &&
@@ -349,11 +355,11 @@ service cloud.firestore {
         isOptStr(data, 'previousTableNumber', 32) &&
         (!('tableTransferHistory' in data) || data.tableTransferHistory == null || (data.tableTransferHistory is list && data.tableTransferHistory.size() <= 50)) &&
         (!('statusHistory' in data) || data.statusHistory == null || (data.statusHistory is list && data.statusHistory.size() <= 100)) &&
-        isOptNumNonNeg(data, 'discountAmount') &&
-        isOptNumNonNeg(data, 'deliveryFee') &&
-        isOptNumNonNeg(data, 'gstAmount') &&
-        isOptNumNonNeg(data, 'paidAmount') &&
-        isOptNumNonNeg(data, 'refundedAmount') &&
+        isOptNumNonNegOrUnchanged(data, 'discountAmount') &&
+        isOptNumNonNegOrUnchanged(data, 'deliveryFee') &&
+        isOptNumNonNegOrUnchanged(data, 'gstAmount') &&
+        isOptNumNonNegOrUnchanged(data, 'paidAmount') &&
+        isOptNumNonNegOrUnchanged(data, 'refundedAmount') &&
         data.updatedAt is timestamp;
     }
 
@@ -362,15 +368,16 @@ service cloud.firestore {
         data.status is string &&
         data.status.size() <= 24 &&
         data.status in ['new', 'accepted', 'preparing', 'ready', 'collected', 'served', 'out_for_delivery', 'completed'] &&
+        isOptStr(data, 'tableSessionId', 128) &&
         (!('items' in data) || data.items == null || (data.items is list && data.items.size() <= 200)) &&
         isOptNum(data, 'prepTimeMins') &&
         isOptBool(data, 'inventoryDeducted') &&
         (!('statusHistory' in data) || data.statusHistory == null || (data.statusHistory is list && data.statusHistory.size() <= 100)) &&
-        isOptNumNonNeg(data, 'discountAmount') &&
-        isOptNumNonNeg(data, 'deliveryFee') &&
-        isOptNumNonNeg(data, 'gstAmount') &&
-        isOptNumNonNeg(data, 'paidAmount') &&
-        isOptNumNonNeg(data, 'refundedAmount') &&
+        isOptNumNonNegOrUnchanged(data, 'discountAmount') &&
+        isOptNumNonNegOrUnchanged(data, 'deliveryFee') &&
+        isOptNumNonNegOrUnchanged(data, 'gstAmount') &&
+        isOptNumNonNegOrUnchanged(data, 'paidAmount') &&
+        isOptNumNonNegOrUnchanged(data, 'refundedAmount') &&
         data.updatedAt is timestamp;
     }
 
@@ -382,10 +389,6 @@ service cloud.firestore {
         ('paidAmount' in data) &&
         data.paidAmount is number &&
         data.paidAmount >= 0 &&
-        isOptNumNonNeg(data, 'refundedAmount') &&
-        isOptNumNonNeg(data, 'discountAmount') &&
-        isOptNumNonNeg(data, 'deliveryFee') &&
-        isOptNumNonNeg(data, 'gstAmount') &&
         (!('statusHistory' in data) || data.statusHistory == null || (data.statusHistory is list && data.statusHistory.size() <= 100)) &&
         data.updatedAt is timestamp;
     }
@@ -554,6 +557,10 @@ service cloud.firestore {
         data.status is string &&
         data.status.size() <= 24 &&
         data.status in ['open', 'awaiting_payment', 'closed'] &&
+        isOptStr(data, 'tableId', 64) &&
+        isOptStr(data, 'tableNumber', 32) &&
+        (!('mergedTableIds' in data) || data.mergedTableIds == null || (data.mergedTableIds is list && data.mergedTableIds.size() <= 12)) &&
+        (!('mergedTableNumbers' in data) || data.mergedTableNumbers == null || (data.mergedTableNumbers is list && data.mergedTableNumbers.size() <= 12)) &&
         (!('orderIds' in data) || (data.orderIds is list && data.orderIds.size() <= 100)) &&
         (!('closedAt' in data) || data.closedAt == null || data.closedAt is timestamp || (data.closedAt is string && data.closedAt.size() <= 60)) &&
         isOptStr(data, 'closedByUid', 128) &&
@@ -944,13 +951,13 @@ service cloud.firestore {
     match /orders/{orderId} {
       allow get: if isValidId(orderId) && isVerified() && (
         isPosStaff() || isKitchenStaff() || isAccountsOrAdmin() ||
-        (isDriverStaff() && existing().driverId == request.auth.uid) ||
-        (existing().customerUid == request.auth.uid)
+        (isDriverStaff() && ('driverId' in existing()) && existing().driverId == request.auth.uid) ||
+        (('customerUid' in existing()) && existing().customerUid == request.auth.uid)
       );
       allow list: if isVerified() && (
         ((isPosStaff() || isKitchenStaff() || isAccountsOrAdmin()) && existing().environment in ['production', 'test']) ||
-        (isDriverStaff() && existing().driverId == request.auth.uid) ||
-        (existing().customerUid == request.auth.uid)
+        (isDriverStaff() && ('driverId' in existing()) && existing().driverId == request.auth.uid) ||
+        (('customerUid' in existing()) && existing().customerUid == request.auth.uid)
       );
       allow create: if isValidId(orderId) && isValidOrderCreate(incoming()) && isValidOrder(incoming()) &&
         incoming().createdAt == request.time &&
@@ -976,20 +983,29 @@ service cloud.firestore {
         (
           (
             (!('status' in existing()) || !(existing().status in ['cancelled', 'refunded', 'rejected'])) && (
-              // Narrowly scoped table allocation & transfer update (evaluated before full-document validation)
+              // 1. Narrowly scoped POS payment recording update (evaluated FIRST before any other branch so served/legacy website orders never fail unrelated fields)
+              (
+                isPosStaff() &&
+                (!('held' in existing()) || existing().held != true) &&
+                isValidOrderPaymentUpdate(incoming()) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'paidAmount', 'paymentStatus', 'statusHistory', 'updatedAt'
+                ])
+              ) ||
+              // 2. Narrowly scoped table allocation & transfer update (also permits status, paymentStatus & paidAmount sync)
               (isPosStaff() && isValidOrderTableAllocationUpdate(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly([
                 'tableId', 'tableNumber', 'tableSessionId', 'allocationStatus',
                 'allocatedByUid', 'allocatedByName', 'allocatedAt',
                 'previousTableId', 'previousTableNumber', 'tableTransferHistory',
-                'discountAmount', 'deliveryFee', 'gstAmount', 'paidAmount', 'refundedAmount',
+                'status', 'paymentStatus', 'discountAmount', 'deliveryFee', 'gstAmount', 'paidAmount', 'refundedAmount',
                 'statusHistory', 'updatedAt'
               ])) ||
-              // Narrowly scoped kitchen status / served / recall-to-preparing update (financial & customer fields protected)
+              // 3. Narrowly scoped kitchen status / served / recall-to-preparing update (financial & customer fields protected)
               (
                 (isPosStaff() || isKitchenStaff()) &&
                 isValidOrderKitchenStatusUpdate(incoming()) &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status', 'items', 'prepTimeMins', 'statusHistory', 'inventoryDeducted',
+                  'status', 'tableSessionId', 'items', 'prepTimeMins', 'statusHistory', 'inventoryDeducted',
                   'discountAmount', 'deliveryFee', 'gstAmount', 'paidAmount', 'refundedAmount',
                   'updatedAt'
                 ]) &&
@@ -1004,15 +1020,17 @@ service cloud.firestore {
                   )
                 )
               ) ||
-              // Narrowly scoped POS payment recording update (evaluated before full-document validation so served/legacy website orders never fail unrelated fields)
+              // 4. Narrowly scoped test customer self-payment update (guarded customerUid check)
               (
-                isPosStaff() &&
-                !('held' in existing() && existing().held == true) &&
+                !isOrderTerminal(existing().status) &&
+                isVerified() &&
+                existing().environment == 'test' &&
+                ('customerUid' in existing()) &&
+                existing().customerUid == request.auth.uid &&
+                (!('held' in existing()) || existing().held != true) &&
                 isValidOrderPaymentUpdate(incoming()) &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
-                  'paidAmount', 'paymentStatus', 'refundedAmount',
-                  'discountAmount', 'deliveryFee', 'gstAmount',
-                  'statusHistory', 'updatedAt'
+                  'paidAmount', 'paymentStatus', 'statusHistory', 'updatedAt'
                 ])
               )
             )
@@ -1045,10 +1063,10 @@ service cloud.firestore {
                 'inventoryDeducted', 'assignedStaffId', 'assignedStaffName', 'customerName',
                 'customerPhone', 'customerEmail', 'updatedAt'
               ])) ||
-              (!isOrderTerminal(existing().status) && isDriverStaff() && existing().driverId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
+              (!isOrderTerminal(existing().status) && isDriverStaff() && ('driverId' in existing()) && existing().driverId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'deliveryStatus', 'statusHistory', 'updatedAt'
               ])) ||
-              (!isOrderTerminal(existing().status) && isVerified() && existing().environment == 'test' && existing().customerUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
+              (!isOrderTerminal(existing().status) && isVerified() && existing().environment == 'test' && ('customerUid' in existing()) && existing().customerUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
                 'paymentStatus', 'paidAmount', 'statusHistory', 'updatedAt'
               ]))
             )
@@ -1095,15 +1113,26 @@ service cloud.firestore {
     }
 
     match /payments/{paymentId} {
-      allow get: if isValidId(paymentId) && (isPosStaff() || isAccountsOrAdmin());
+      allow get: if isValidId(paymentId) && (
+        isPosStaff() ||
+        isAccountsOrAdmin() ||
+        (isVerified() && (resource == null || existing().recordedByUid == request.auth.uid))
+      );
       allow list: if (isPosStaff() || isAccountsOrAdmin()) && existing().environment in ['production', 'test'];
       allow create: if isValidId(paymentId) && isValidPaymentCreate(incoming()) && isValidPayment(incoming()) &&
         incoming().recordedByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
-        exists(/databases/$(database)/documents/orders/$(incoming().orderId)) &&
         (
           isPosStaff() ||
-          (isVerified() && incoming().environment == 'test' && incoming().method == 'online_stripe')
+          (
+            isVerified() &&
+            incoming().environment == 'test' &&
+            incoming().method == 'online_stripe' &&
+            (
+              exists(/databases/$(database)/documents/orders/$(incoming().orderId)) ||
+              existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId))
+            )
+          )
         );
       allow update: if isValidId(paymentId) && isValidPayment(incoming()) && isManagerOrAdmin() &&
         (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
@@ -1200,6 +1229,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           (isPosStaff() && isValidTableSessionStatusUpdate(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'tableId', 'tableNumber', 'mergedTableIds', 'mergedTableNumbers',
             'status', 'orderIds', 'closedAt', 'closedByUid', 'closedByName', 'closureExceptionReason', 'updatedAt'
           ])) ||
           (isValidTableSession(incoming()) && (
@@ -1357,7 +1387,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
       allow update: if isValidId(shiftId) &&
         (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
-        incoming().staffUid == existing().staffUid &&
+        (!('staffUid' in existing()) || incoming().staffUid == existing().staffUid) &&
         incoming().updatedAt == request.time &&
         (
           (isPosStaff() && existing().status == 'open' && incoming().status == 'open' &&

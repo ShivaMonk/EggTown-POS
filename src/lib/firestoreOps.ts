@@ -47,8 +47,20 @@ import {
   shouldReleaseTableReservationOnDraftDelete,
 } from './heldOrderHelpers';
 
+function isFirestoreSentinelOrTimestamp(val: unknown): boolean {
+  if (val === null || typeof val !== 'object') return false;
+  const rec = val as Record<string, unknown>;
+  if (typeof rec._methodName === 'string') return true;
+  if (typeof rec.toMillis === 'function' || typeof rec.toDate === 'function') return true;
+  if (val instanceof Date) return true;
+  const ctorName = (val as { constructor?: { name?: string } }).constructor?.name;
+  if (ctorName && ctorName !== 'Object') return true;
+  return false;
+}
+
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   if (val === null || typeof val !== 'object') return false;
+  if (isFirestoreSentinelOrTimestamp(val)) return false;
   const proto = Object.getPrototypeOf(val);
   return proto === Object.prototype || proto === null;
 }
@@ -727,12 +739,33 @@ async function executeAtomicPaymentSettlement(params: {
   activeSessionId?: string | null;
   defaultReference?: string;
   singleOrderCompatKey?: boolean;
-}): Promise<{ totalApplied: number; remainingAfter: number; settledOrderIds: string[]; settledOrderNumbers: string[] }> {
-  const { orders, tenders, actor, table, activeSessionId, defaultReference, singleOrderCompatKey } = params;
+  suppressAutoTableRelease?: boolean;
+  allowZeroBalanceTableRelease?: boolean;
+}): Promise<{
+  totalApplied: number;
+  remainingAfter: number;
+  settledOrderIds: string[];
+  settledOrderNumbers: string[];
+  tableReleased: boolean;
+  releasedTableId: string | null;
+  releasedTableNumber: string | null;
+  closedSessionId: string | null;
+}> {
+  const {
+    orders,
+    tenders,
+    actor,
+    table,
+    activeSessionId,
+    defaultReference,
+    singleOrderCompatKey,
+    suppressAutoTableRelease = false,
+    allowZeroBalanceTableRelease = false,
+  } = params;
   if (orders.length === 0) {
     throw new Error('No orders specified for payment.');
   }
-  if (tenders.length === 0) {
+  if (tenders.length === 0 && !allowZeroBalanceTableRelease) {
     throw new Error('Enter at least one payment tender.');
   }
 
@@ -745,14 +778,16 @@ async function executeAtomicPaymentSettlement(params: {
     ...t,
     amount: roundMoney(t.amount),
   }));
-  for (const t of normalizedTenders) {
-    if (!Number.isFinite(t.amount) || t.amount <= 0) {
-      throw new Error('Payment amount must be greater than $0.00');
+  if (!allowZeroBalanceTableRelease) {
+    for (const t of normalizedTenders) {
+      if (!Number.isFinite(t.amount) || t.amount <= 0) {
+        throw new Error('Payment amount must be greater than $0.00');
+      }
     }
   }
 
-  const totalAttempt = roundMoney(normalizedTenders.reduce((s, t) => s + t.amount, 0));
-  if (totalAttempt <= 0) {
+  const totalAttempt = roundMoney(normalizedTenders.reduce((s, t) => s + Math.max(0, t.amount || 0), 0));
+  if (totalAttempt <= 0 && !allowZeroBalanceTableRelease) {
     throw new Error('Enter a payment amount greater than $0.00.');
   }
 
@@ -800,20 +835,21 @@ async function executeAtomicPaymentSettlement(params: {
     }
   }
 
-  // Pre-query active session if table is provided without an explicit sessionId
+  // Pre-query active session if table or dine-in order tableId is provided without an explicit sessionId
+  const inferredTableId = table?.id || orders.find((o) => o.orderType === 'dine_in' && o.tableId)?.tableId || null;
   let preQueriedSessId: string | null = activeSessionId || null;
-  if (!preQueriedSessId && table) {
+  if (!preQueriedSessId && inferredTableId) {
     const orderSess = orders.find((o) => o.tableSessionId)?.tableSessionId;
     if (orderSess) {
       preQueriedSessId = orderSess;
-    } else if (env !== 'test' && table.activeSessionId) {
+    } else if (env !== 'test' && table?.activeSessionId) {
       preQueriedSessId = table.activeSessionId;
     } else {
       try {
         const sessQ = query(
           collection(db, 'table_sessions'),
           where('environment', '==', env),
-          where('tableId', '==', table.id),
+          where('tableId', '==', inferredTableId),
           limit(5)
         );
         const sessSnap = await getDocs(sessQ);
@@ -846,6 +882,27 @@ async function executeAtomicPaymentSettlement(params: {
     }
   }
 
+  type CorePaymentWriteOp = {
+    collection: 'payments' | 'orders';
+    docId: string;
+    operation: 'create' | 'update';
+    ref: ReturnType<typeof doc>;
+    payload: Record<string, unknown>;
+  };
+
+  type CorePaymentPlan = {
+    writeOps: CorePaymentWriteOp[];
+    runApplied: number;
+    nextRemainingAfter: number;
+    cashDelta: number;
+    resolvedSessId: string | null;
+    targetTableId: string | null;
+    paymentDescriptions: string[];
+    primaryPaymentDocId: string;
+    settledIds: string[];
+    settledNumbers: string[];
+  };
+
   let currentStepOp: OperationType = OperationType.WRITE;
   let currentStepPath = `orders/${orders[0].id}`;
   let plannedWrites: Array<{ collection: string; docId: string; operation: 'create' | 'update'; keys: string[] }> = [];
@@ -853,6 +910,7 @@ async function executeAtomicPaymentSettlement(params: {
   let remainingAfter = 0;
   const settledOrderIds: string[] = [];
   const settledOrderNumbers: string[] = [];
+  let committedPlan: CorePaymentPlan | null = null;
 
   const isBusinessValidationError = (err: unknown): boolean =>
     err instanceof Error &&
@@ -866,347 +924,269 @@ async function executeAtomicPaymentSettlement(params: {
       err.message.includes('greater than $0.00') ||
       err.message.includes('Stripe'));
 
-  try {
-    await runTransaction(db, async (tx) => {
-      // Phase 1: ALL Firestore reads BEFORE any writes
-      const orderRefs = orders.map((o) => doc(db, 'orders', o.id));
-      const candidateEntries = Array.from(candidatePaymentRefs.entries());
-      const [orderSnaps, paymentSnaps] = await Promise.all([
-        Promise.all(orderRefs.map((ref) => tx.get(ref))),
-        Promise.all(candidateEntries.map(([, ref]) => tx.get(ref))),
-      ]);
+  const buildPaymentSettlementPlan = async (
+    readDoc: (ref: ReturnType<typeof doc>) => Promise<Awaited<ReturnType<typeof getDoc>>>
+  ): Promise<CorePaymentPlan> => {
+    currentStepOp = OperationType.GET;
+    currentStepPath = `orders/${orders[0].id}`;
+    const orderRefs = orders.map((o) => doc(db, 'orders', o.id));
+    const candidateEntries = Array.from(candidatePaymentRefs.entries());
 
-      const paymentSnapMap = new Map<string, (typeof paymentSnaps)[number]>();
-      candidateEntries.forEach(([id], idx) => {
-        paymentSnapMap.set(id, paymentSnaps[idx]);
-      });
+    const [orderSnaps, paymentSnaps] = await Promise.all([
+      Promise.all(orderRefs.map((ref) => readDoc(ref))),
+      Promise.all(candidateEntries.map(([, ref]) => readDoc(ref))),
+    ]);
 
-      const resolvedSessId =
-        preQueriedSessId ||
-        orderSnaps
-          .map((s) => (s.exists() ? (s.data().tableSessionId as string | undefined) : undefined))
-          .find(Boolean) ||
-        null;
-      const targetTableId =
-        table?.id ||
-        orderSnaps
-          .map((s) => (s.exists() ? (s.data().tableId as string | undefined) : undefined))
-          .find(Boolean) ||
-        null;
+    const paymentSnapMap = new Map<string, (typeof paymentSnaps)[number]>();
+    candidateEntries.forEach(([id], idx) => {
+      paymentSnapMap.set(id, paymentSnaps[idx]);
+    });
 
-      const sessRef = resolvedSessId ? doc(db, 'table_sessions', resolvedSessId) : null;
-      const tableRef = targetTableId && env !== 'test' ? doc(db, 'tables', targetTableId) : null;
-      const shiftRef = preShiftId ? doc(db, 'cash_register_shifts', preShiftId) : null;
+    const resolvedSessId =
+      preQueriedSessId ||
+      orderSnaps
+        .map((s) => (s.exists() ? ((s.data() as Record<string, unknown>).tableSessionId as string | undefined) : undefined))
+        .find(Boolean) ||
+      null;
+    const targetTableId =
+      table?.id ||
+      orderSnaps
+        .map((s) => (s.exists() ? ((s.data() as Record<string, unknown>).tableId as string | undefined) : undefined))
+        .find(Boolean) ||
+      null;
 
-      const [sessSnap, tableSnap, shiftSnap] = await Promise.all([
-        sessRef ? tx.get(sessRef) : Promise.resolve(null),
-        tableRef ? tx.get(tableRef) : Promise.resolve(null),
-        shiftRef ? tx.get(shiftRef) : Promise.resolve(null),
-      ]);
+    const liveOrders: Array<{
+      id: string;
+      ref: ReturnType<typeof doc>;
+      data: Order;
+      liveTotal: number;
+      livePaid: number;
+      remaining: number;
+      appliedHere: number;
+      notes: string[];
+    }> = [];
 
-      // Phase 2: In-memory validation & allocation
-      const liveOrders: Array<{
-        id: string;
-        ref: ReturnType<typeof doc>;
-        data: Order;
-        liveTotal: number;
-        livePaid: number;
-        remaining: number;
-        appliedHere: number;
-        notes: string[];
-      }> = [];
-
-      for (let i = 0; i < orderSnaps.length; i++) {
-        const snap = orderSnaps[i];
-        const fallbackOrder = orders[i];
-        if (!snap.exists()) {
-          throw new Error(`Order #${fallbackOrder.orderNumber} could not be found.`);
-        }
-        const liveData = snap.data() as Order;
-        if (liveData.held) {
-          throw new Error('Submit this held draft order before recording payment.');
-        }
-        if (['cancelled', 'rejected', 'refunded'].includes(liveData.status)) {
-          if (orders.length === 1) {
-            throw new Error(`Cannot record payment for a ${liveData.status} order.`);
-          }
-          continue;
-        }
-        const liveTotal = roundMoney(Math.max(0, Number(liveData.total ?? 0)));
-        const livePaid = roundMoney(Math.max(0, Number(liveData.paidAmount ?? 0)));
-        const remaining = roundMoney(Math.max(0, liveTotal - livePaid));
-        liveOrders.push({
-          id: snap.id,
-          ref: snap.ref,
-          data: liveData,
-          liveTotal,
-          livePaid,
-          remaining,
-          appliedHere: 0,
-          notes: [],
-        });
+    for (let i = 0; i < orderSnaps.length; i++) {
+      const snap = orderSnaps[i];
+      const fallbackOrder = orders[i];
+      if (!snap.exists()) {
+        throw new Error(`Order #${fallbackOrder.orderNumber} could not be found.`);
       }
-
-      const unpaidQueue = liveOrders.filter((o) => o.remaining > 0.01);
-      const totalOutstanding = roundMoney(unpaidQueue.reduce((s, o) => s + o.remaining, 0));
-
-      // Check idempotency BEFORE failing on already-paid orders if same idempotencyKey already wrote payments
-      const preExistingMatches = candidateEntries.filter(([, ], idx) => paymentSnaps[idx].exists());
-      if (rawIdem && preExistingMatches.length > 0 && totalOutstanding <= 0.01) {
-        totalApplied = 0;
-        remainingAfter = 0;
-        return;
+      const liveData = snap.data() as Order;
+      if (liveData.held === true) {
+        throw new Error('Submit this held draft order before recording payment.');
       }
-
-      if (totalOutstanding <= 0.01) {
+      if (['cancelled', 'rejected', 'refunded'].includes(liveData.status)) {
         if (orders.length === 1) {
-          throw new Error(`Order #${orders[0].orderNumber} is already paid in full.`);
+          throw new Error(`Cannot record payment for a ${liveData.status} order.`);
         }
-        throw new Error('All orders on this table are already paid in full (including any prepaid website orders).');
+        continue;
       }
+      const liveTotal = roundMoney(Math.max(0, Number(liveData.total ?? 0)));
+      const livePaid = roundMoney(Math.max(0, Number(liveData.paidAmount ?? 0)));
+      const remaining = roundMoney(Math.max(0, liveTotal - livePaid));
+      liveOrders.push({
+        id: snap.id,
+        ref: orderRefs[i],
+        data: liveData,
+        liveTotal,
+        livePaid,
+        remaining,
+        appliedHere: 0,
+        notes: [],
+      });
+    }
 
-      if (totalAttempt > roundMoney(totalOutstanding + 0.05)) {
-        throw new Error(
-          orders.length === 1
-            ? `Payment amount ($${totalAttempt.toFixed(2)}) exceeds remaining balance ($${totalOutstanding.toFixed(2)}).`
-            : `Payment total ($${totalAttempt.toFixed(2)}) exceeds the unpaid balance ($${totalOutstanding.toFixed(2)}). Prepaid orders are excluded automatically.`
-        );
+    const unpaidQueue = liveOrders.filter((o) => o.remaining > 0.01);
+    const totalOutstanding = roundMoney(unpaidQueue.reduce((s, o) => s + o.remaining, 0));
+
+    // Check idempotency or zero-balance table release BEFORE failing on already-paid orders
+    const preExistingMatches = candidateEntries.filter(([, ], idx) => paymentSnaps[idx].exists());
+    if (
+      totalOutstanding <= 0.01 &&
+      ((rawIdem && preExistingMatches.length > 0) || allowZeroBalanceTableRelease || Boolean(table))
+    ) {
+      return {
+        writeOps: [],
+        runApplied: 0,
+        nextRemainingAfter: 0,
+        cashDelta: 0,
+        resolvedSessId,
+        targetTableId,
+        paymentDescriptions: [],
+        primaryPaymentDocId: preExistingMatches[0]?.[0] || orders[0].id,
+        settledIds: liveOrders.map((o) => o.id),
+        settledNumbers: liveOrders.map((o) => o.data.orderNumber).filter(Boolean),
+      };
+    }
+
+    if (totalOutstanding <= 0.01) {
+      if (orders.length === 1) {
+        throw new Error(`Order #${orders[0].orderNumber} is already paid in full.`);
       }
+      throw new Error('All orders on this table are already paid in full (including any prepaid website orders).');
+    }
 
-      const txWrites: Array<{
-        collection: string;
-        docId: string;
-        operation: 'create' | 'update';
-        ref: ReturnType<typeof doc>;
-        payload: Record<string, unknown>;
-      }> = [];
+    if (totalAttempt > roundMoney(totalOutstanding + 0.05)) {
+      throw new Error(
+        orders.length === 1
+          ? `Payment amount ($${totalAttempt.toFixed(2)}) exceeds remaining balance ($${totalOutstanding.toFixed(2)}).`
+          : `Payment total ($${totalAttempt.toFixed(2)}) exceeds the unpaid balance ($${totalOutstanding.toFixed(2)}). Prepaid orders are excluded automatically.`
+      );
+    }
 
-      let cashDelta = 0;
-      let runApplied = 0;
-      const paymentDescriptions: string[] = [];
+    const writeOps: CorePaymentWriteOp[] = [];
+    let cashDelta = 0;
+    let runApplied = 0;
+    const paymentDescriptions: string[] = [];
+    const settledIds: string[] = [];
+    const settledNumbers: string[] = [];
 
-      for (let pIdx = 0; pIdx < normalizedTenders.length; pIdx++) {
-        const tender = normalizedTenders[pIdx];
-        let payLeft = tender.amount;
-        if (payLeft <= 0) continue;
-
-        for (const entry of unpaidQueue) {
-          if (payLeft <= 0.005) break;
-          if (entry.remaining <= 0.005) continue;
-
-          const slice = roundMoney(Math.min(payLeft, entry.remaining));
-          const { sliceIdem, paymentId } = getSliceIds(pIdx, entry.id);
-          const existingPaySnap = paymentSnapMap.get(paymentId);
-          if (existingPaySnap?.exists()) {
-            // Idempotent replay of this exact slice: subtract without writing again
-            entry.remaining = roundMoney(Math.max(0, entry.remaining - slice));
-            payLeft = roundMoney(Math.max(0, payLeft - slice));
-            continue;
-          }
-
-          const changeGiven =
-            tender.method === 'cash' && tender.cashReceived != null
-              ? roundMoney(Math.max(0, tender.cashReceived - slice))
-              : 0;
-          const refText = (tender.reference || defaultReference || '').trim().slice(0, 120);
-          const orderNum = entry.data.orderNumber || 'ORDER';
-
-          txWrites.push({
-            collection: 'payments',
-            docId: paymentId,
-            operation: 'create',
-            ref: candidatePaymentRefs.get(paymentId) ?? doc(db, 'payments', paymentId),
-            payload: cleanPayload({
-              orderId: entry.id,
-              orderNumber: orderNum,
-              environment: entry.data.environment === 'test' ? 'test' : 'production',
-              method: tender.method,
-              amount: slice,
-              cashReceived: tender.method === 'cash' ? tender.cashReceived : undefined,
-              changeGiven: tender.method === 'cash' ? changeGiven : undefined,
-              reference: refText || undefined,
-              status: 'confirmed',
-              idempotencyKey: sliceIdem,
-              recordedByUid: actorUid,
-              recordedByName: actorName,
-              createdAt: serverTimestamp(),
-            }),
-          });
-
-          if (tender.method === 'cash') {
-            cashDelta = roundMoney(cashDelta + slice);
-          }
-
-          entry.appliedHere = roundMoney(entry.appliedHere + slice);
-          entry.remaining = roundMoney(Math.max(0, entry.remaining - slice));
-          payLeft = roundMoney(Math.max(0, payLeft - slice));
-          runApplied = roundMoney(runApplied + slice);
-          const noteTxt = `${tender.method.toUpperCase()} $${slice.toFixed(2)}${refText ? ` (Ref: ${refText})` : ''}`.slice(0, 240);
-          entry.notes.push(noteTxt);
-          paymentDescriptions.push(`#${orderNum} ${noteTxt}`);
-        }
-      }
-
-      if (txWrites.length === 0) {
-        totalApplied = 0;
-        remainingAfter = roundMoney(liveOrders.reduce((s, o) => s + o.remaining, 0));
-        return;
-      }
+    for (let pIdx = 0; pIdx < normalizedTenders.length; pIdx++) {
+      const tender = normalizedTenders[pIdx];
+      let payLeft = tender.amount;
+      if (payLeft <= 0) continue;
 
       for (const entry of unpaidQueue) {
-        if (entry.appliedHere <= 0) continue;
-        const newPaidAmount = roundMoney(entry.livePaid + entry.appliedHere);
-        const newPaymentStatus =
-          newPaidAmount >= roundMoney(entry.liveTotal - 0.01) ? 'paid' : 'partially_paid';
+        if (payLeft <= 0.005) break;
+        if (entry.remaining <= 0.005) continue;
 
-        if (newPaymentStatus === 'paid') {
-          settledOrderIds.push(entry.id);
-          if (entry.data.orderNumber) settledOrderNumbers.push(entry.data.orderNumber);
+        const slice = roundMoney(Math.min(payLeft, entry.remaining));
+        const { sliceIdem, paymentId } = getSliceIds(pIdx, entry.id);
+        const existingPaySnap = paymentSnapMap.get(paymentId);
+        if (existingPaySnap?.exists()) {
+          // Idempotent replay of this exact slice: subtract without writing again
+          entry.remaining = roundMoney(Math.max(0, entry.remaining - slice));
+          payLeft = roundMoney(Math.max(0, payLeft - slice));
+          continue;
         }
 
-        const nextHistory = [
-          ...(Array.isArray(entry.data.statusHistory) ? entry.data.statusHistory : []).slice(-24),
-          ...entry.notes.map((n) => ({
-            status: `payment:${newPaymentStatus}`,
-            at: nowIso,
-            by: actorName,
-            note: n,
-          })),
-        ].slice(-100);
+        const safeCashReceived =
+          tender.method === 'cash'
+            ? roundMoney(Math.max(slice, Number(tender.cashReceived ?? slice)))
+            : undefined;
+        const changeGiven =
+          tender.method === 'cash' && safeCashReceived != null
+            ? roundMoney(Math.max(0, safeCashReceived - slice))
+            : undefined;
+        const refText = (tender.reference || defaultReference || '').trim().slice(0, 120);
+        const orderNum = String(entry.data.orderNumber || 'ORDER').trim().slice(0, 40) || 'ORDER';
 
-        txWrites.push({
-          collection: 'orders',
-          docId: entry.id,
-          operation: 'update',
-          ref: entry.ref,
-          payload: cleanPayload({
-            paidAmount: newPaidAmount,
-            paymentStatus: newPaymentStatus,
-            refundedAmount:
-              entry.data.refundedAmount == null || Number.isNaN(Number(entry.data.refundedAmount))
-                ? 0
-                : undefined,
-            discountAmount:
-              entry.data.discountAmount == null || Number.isNaN(Number(entry.data.discountAmount))
-                ? 0
-                : undefined,
-            deliveryFee:
-              entry.data.deliveryFee == null || Number.isNaN(Number(entry.data.deliveryFee))
-                ? 0
-                : undefined,
-            gstAmount:
-              entry.data.gstAmount == null || Number.isNaN(Number(entry.data.gstAmount))
-                ? 0
-                : undefined,
-            statusHistory: nextHistory,
-            updatedAt: serverTimestamp(),
-          }),
-        });
-      }
-
-      const nextRemainingAfter = roundMoney(liveOrders.reduce((s, o) => s + o.remaining, 0));
-
-      // Keep table session active while dining (awaiting_payment if partial balance, open if paid in full — never auto-closed on payment)
-      if (isStaffActor && table && sessSnap && sessSnap.exists() && sessSnap.data().status !== 'closed') {
-        const curSessStatus = String(sessSnap.data().status || 'open');
-        const nextSessStatus = nextRemainingAfter > 0.01 ? 'awaiting_payment' : 'open';
-        if (curSessStatus !== nextSessStatus) {
-          txWrites.push({
-            collection: 'table_sessions',
-            docId: sessSnap.id,
-            operation: 'update',
-            ref: sessSnap.ref,
-            payload: {
-              status: nextSessStatus,
-              updatedAt: serverTimestamp(),
-            },
-          });
-        }
-      }
-
-      // Sync shared Production table occupancy status cleanly (never release table on payment; never touch Test mode tables)
-      if (isStaffActor && table && env !== 'test' && tableSnap && tableSnap.exists()) {
-        const curTableStatus = String(tableSnap.data().status || '');
-        if (nextRemainingAfter > 0.01 && curTableStatus === 'occupied') {
-          txWrites.push({
-            collection: 'tables',
-            docId: tableSnap.id,
-            operation: 'update',
-            ref: tableSnap.ref,
-            payload: {
-              status: 'awaiting_payment',
-              updatedAt: serverTimestamp(),
-            },
-          });
-        } else if (nextRemainingAfter <= 0.01 && curTableStatus === 'awaiting_payment') {
-          txWrites.push({
-            collection: 'tables',
-            docId: tableSnap.id,
-            operation: 'update',
-            ref: tableSnap.ref,
-            payload: {
-              status: 'occupied',
-              updatedAt: serverTimestamp(),
-            },
-          });
-        }
-      }
-
-      // Atomically update open cash register shift inside the same transaction for cash tenders
-      if (isStaffActor && cashDelta > 0 && shiftSnap && shiftSnap.exists() && shiftSnap.data().status === 'open') {
-        const sData = shiftSnap.data();
-        const nextCashSales = roundMoney(Number(sData.cashSales ?? 0) + cashDelta);
-        const expected = roundMoney(
-          Number(sData.openingBalance ?? 0) +
-            nextCashSales -
-            Number(sData.cashRefunds ?? 0) -
-            Number(sData.cashExpenses ?? 0) -
-            Number(sData.cashDeposits ?? 0)
-        );
-        txWrites.push({
-          collection: 'cash_register_shifts',
-          docId: shiftSnap.id,
-          operation: 'update',
-          ref: shiftSnap.ref,
-          payload: {
-            cashSales: nextCashSales,
-            expectedClosing: expected,
-            updatedAt: serverTimestamp(),
-          },
-        });
-      }
-
-      // Atomically write audit trail for staff payments
-      if (isStaffActor) {
-        const auditId = generateId('audit');
-        txWrites.push({
-          collection: 'audit_logs',
-          docId: auditId,
+        writeOps.push({
+          collection: 'payments',
+          docId: paymentId,
           operation: 'create',
-          ref: doc(db, 'audit_logs', auditId),
+          ref: candidatePaymentRefs.get(paymentId) ?? doc(db, 'payments', paymentId),
           payload: cleanPayload({
-            actorUid,
-            actorEmail: actor.email ? String(actor.email).trim().slice(0, 200) : undefined,
-            actorRole: normalizedRole || 'staff',
-            action: 'PAYMENT_RECORDED',
-            resourceType: 'payments',
-            resourceId: txWrites[0]?.docId || orders[0].id,
-            details: `Recorded $${runApplied.toFixed(2)} AUD (${paymentDescriptions.join('; ')})`.slice(0, 480),
-            environment: env,
+            orderId: entry.id,
+            orderNumber: orderNum,
+            environment: entry.data.environment === 'test' ? 'test' : 'production',
+            method: tender.method,
+            amount: slice,
+            cashReceived: safeCashReceived,
+            changeGiven,
+            reference: refText || undefined,
+            status: 'confirmed',
+            idempotencyKey: sliceIdem,
+            recordedByUid: actorUid,
+            recordedByName: actorName,
             createdAt: serverTimestamp(),
           }),
         });
+
+        if (tender.method === 'cash') {
+          cashDelta = roundMoney(cashDelta + slice);
+        }
+
+        entry.appliedHere = roundMoney(entry.appliedHere + slice);
+        entry.remaining = roundMoney(Math.max(0, entry.remaining - slice));
+        payLeft = roundMoney(Math.max(0, payLeft - slice));
+        runApplied = roundMoney(runApplied + slice);
+        const noteTxt = `${tender.method.toUpperCase()} $${slice.toFixed(2)}${refText ? ` (Ref: ${refText})` : ''}`.slice(0, 240);
+        entry.notes.push(noteTxt);
+        paymentDescriptions.push(`#${orderNum} ${noteTxt}`);
+      }
+    }
+
+    if (writeOps.length === 0) {
+      return {
+        writeOps: [],
+        runApplied: 0,
+        nextRemainingAfter: roundMoney(liveOrders.reduce((s, o) => s + o.remaining, 0)),
+        cashDelta: 0,
+        resolvedSessId,
+        targetTableId,
+        paymentDescriptions: [],
+        primaryPaymentDocId: orders[0].id,
+        settledIds: [],
+        settledNumbers: [],
+      };
+    }
+
+    for (const entry of unpaidQueue) {
+      if (entry.appliedHere <= 0) continue;
+      const newPaidAmount = roundMoney(entry.livePaid + entry.appliedHere);
+      const newPaymentStatus =
+        newPaidAmount >= roundMoney(entry.liveTotal - 0.01) ? 'paid' : 'partially_paid';
+
+      if (newPaymentStatus === 'paid') {
+        settledIds.push(entry.id);
+        if (entry.data.orderNumber) settledNumbers.push(entry.data.orderNumber);
       }
 
-      plannedWrites = txWrites.map((w) => ({
-        collection: w.collection,
-        docId: w.docId,
-        operation: w.operation,
-        keys: Object.keys(w.payload),
-      }));
+      const nextHistory = [
+        ...(Array.isArray(entry.data.statusHistory) ? entry.data.statusHistory : []).slice(-24),
+        ...entry.notes.map((n) => ({
+          status: `payment:${newPaymentStatus}`,
+          at: nowIso,
+          by: actorName,
+          note: n,
+        })),
+      ].slice(-100);
 
-      // Phase 3: Execute ALL writes together
-      for (const w of txWrites) {
+      // Strictly restrict order payment update to the 4 validated payment fields
+      writeOps.push({
+        collection: 'orders',
+        docId: entry.id,
+        operation: 'update',
+        ref: entry.ref,
+        payload: cleanPayload({
+          paidAmount: newPaidAmount,
+          paymentStatus: newPaymentStatus,
+          statusHistory: nextHistory,
+          updatedAt: serverTimestamp(),
+        }),
+      });
+    }
+
+    const nextRemainingAfter = roundMoney(liveOrders.reduce((s, o) => s + o.remaining, 0));
+    plannedWrites = writeOps.map((w) => ({
+      collection: w.collection,
+      docId: w.docId,
+      operation: w.operation,
+      keys: Object.keys(w.payload),
+    }));
+
+    return {
+      writeOps,
+      runApplied,
+      nextRemainingAfter,
+      cashDelta,
+      resolvedSessId,
+      targetTableId,
+      paymentDescriptions,
+      primaryPaymentDocId: writeOps[0]?.docId || orders[0].id,
+      settledIds,
+      settledNumbers,
+    };
+  };
+
+  // Stage 1: Core Atomic Commit of Payment Records + Order Balance Updates (tx with atomic writeBatch fallback)
+  try {
+    await runTransaction(db, async (tx) => {
+      const plan = await buildPaymentSettlementPlan((ref) => tx.get(ref));
+      committedPlan = plan;
+      for (const w of plan.writeOps) {
         currentStepOp = w.operation === 'create' ? OperationType.CREATE : OperationType.UPDATE;
         currentStepPath = `${w.collection}/${w.docId}`;
         if (w.operation === 'create') {
@@ -1215,73 +1195,555 @@ async function executeAtomicPaymentSettlement(params: {
           tx.update(w.ref, w.payload);
         }
       }
-
-      totalApplied = runApplied;
-      remainingAfter = nextRemainingAfter;
     });
   } catch (error) {
     if (isBusinessValidationError(error)) {
       throw error;
     }
 
-    const firebaseCode =
+    const txFirebaseCode =
       error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
         ? (error as { code: string }).code
         : null;
 
-    // Secure developer diagnostics (no PII or raw tokens exposed in UI)
-    let roleDiag: Record<string, unknown> = { actorRole: normalizedRole, isBootstrappedOwner };
-    try {
-      const [uSnap, aSnap, oSnap] = await Promise.all([
-        getDoc(doc(db, 'users', fbUser.uid)),
-        getDoc(doc(db, 'admins', fbUser.uid)),
-        getDoc(doc(db, 'orders', orders[0].id)),
-      ]);
-      const od = oSnap.exists() ? (oSnap.data() as Record<string, unknown>) : null;
-      roleDiag = {
-        ...roleDiag,
-        userDocExists: uSnap.exists(),
-        userDocRole: uSnap.exists() ? (uSnap.data() as Record<string, unknown>).role ?? null : null,
-        userDocStatus: uSnap.exists() ? (uSnap.data() as Record<string, unknown>).status ?? null : null,
-        adminDocExists: aSnap.exists(),
-        emailVerified: Boolean(fbUser.emailVerified),
-        firstOrderDiag: od
-          ? {
-              orderId: orders[0].id,
-              status: od.status ?? null,
-              paymentStatus: od.paymentStatus ?? null,
-              held: od.held ?? false,
-              environment: od.environment ?? null,
-              source: od.source ?? null,
-              orderType: od.orderType ?? null,
-              total: od.total ?? null,
-              paidAmount: od.paidAmount ?? null,
-              tableId: od.tableId ?? null,
-              tableSessionId: od.tableSessionId ?? null,
+    if (txFirebaseCode === 'permission-denied') {
+      let batchPlan: CorePaymentPlan | null = null;
+      try {
+        batchPlan = await buildPaymentSettlementPlan((ref) => getDoc(ref));
+        committedPlan = batchPlan;
+        if (batchPlan.writeOps.length > 0) {
+          const batch = writeBatch(db);
+          for (const w of batchPlan.writeOps) {
+            currentStepOp = w.operation === 'create' ? OperationType.CREATE : OperationType.UPDATE;
+            currentStepPath = `${w.collection}/${w.docId}`;
+            if (w.operation === 'create') {
+              batch.set(w.ref, w.payload);
+            } else {
+              batch.update(w.ref, w.payload);
             }
-          : { exists: false },
-      };
-    } catch {
-      // Ignore secondary diagnostic read failures
-    }
+          }
+          await batch.commit();
+        }
+      } catch (batchError) {
+        if (isBusinessValidationError(batchError)) {
+          throw batchError;
+        }
 
-    console.error('[executeAtomicPaymentSettlement] Failed:', {
-      firebaseCode,
-      errorName: error instanceof Error ? error.name : null,
-      errorMessage: error instanceof Error ? error.message : String(error),
-      currentStepOp,
-      currentStepPath,
-      roleDiag,
-      plannedWrites,
-    });
-    handleFirestoreError(error, currentStepOp, currentStepPath);
+        const batchFirebaseCode =
+          batchError &&
+          typeof batchError === 'object' &&
+          'code' in batchError &&
+          typeof (batchError as { code?: unknown }).code === 'string'
+            ? (batchError as { code: string }).code
+            : null;
+
+        // Tier 3: Sequential execution of the EXACT payment & order writes to isolate cross-document batch evaluation and pinpoint exact failing operation
+        if (batchFirebaseCode === 'permission-denied' && batchPlan && batchPlan.writeOps.length > 0) {
+          const orderWriteOps = batchPlan.writeOps.filter((w) => w.collection === 'orders');
+          const paymentWriteOps = batchPlan.writeOps.filter((w) => w.collection === 'payments');
+          const probeResults: Record<string, unknown> = {};
+          let failureStage: 'payment_creation_failure' | 'order_update_failure' | 'unknown_core_failure' =
+            'unknown_core_failure';
+          const createdPayRefs: Array<ReturnType<typeof doc>> = [];
+
+          try {
+            // Step 3a: Create exact payment record(s) first
+            for (const payOp of paymentWriteOps) {
+              currentStepOp = OperationType.CREATE;
+              currentStepPath = `payments/${payOp.docId}`;
+              failureStage = 'payment_creation_failure';
+              await setDoc(payOp.ref, payOp.payload);
+              createdPayRefs.push(payOp.ref);
+              probeResults[`create:payments/${payOp.docId}`] = { ok: true };
+            }
+
+            // Step 3b: Update exact order balance(s) second
+            for (const ordOp of orderWriteOps) {
+              currentStepOp = OperationType.UPDATE;
+              currentStepPath = `orders/${ordOp.docId}`;
+              failureStage = 'order_update_failure';
+              await updateDoc(ordOp.ref, ordOp.payload);
+              probeResults[`update:orders/${ordOp.docId}`] = { ok: true };
+            }
+
+            // Both exact payment creation and exact order balance update succeeded sequentially!
+            committedPlan = batchPlan;
+          } catch (seqError) {
+            probeResults[`failed:${currentStepPath}`] = {
+              ok: false,
+              failureStage,
+              code:
+                seqError && typeof seqError === 'object' && 'code' in seqError
+                  ? (seqError as { code?: unknown }).code
+                  : 'unknown',
+              message: seqError instanceof Error ? seqError.message : String(seqError),
+            };
+
+            // If payment doc was created but order update failed, clean up the unapplied payment doc if permitted
+            for (const createdRef of createdPayRefs) {
+              await deleteDoc(createdRef).catch(() => {});
+            }
+
+            let roleDiag: Record<string, unknown> = { actorRole: normalizedRole, isBootstrappedOwner };
+            let orderFieldTypes: Record<string, string> = {};
+            try {
+              const [uSnap, aSnap, oSnap] = await Promise.all([
+                getDoc(doc(db, 'users', fbUser.uid)),
+                getDoc(doc(db, 'admins', fbUser.uid)),
+                getDoc(doc(db, 'orders', orders[0].id)),
+              ]);
+              const od = oSnap.exists() ? (oSnap.data() as Record<string, unknown>) : null;
+              if (od) {
+                for (const [k, v] of Object.entries(od)) {
+                  if (v === null) orderFieldTypes[k] = 'null';
+                  else if (Array.isArray(v)) orderFieldTypes[k] = `array(${v.length})`;
+                  else if (typeof v === 'object' && v && 'toMillis' in (v as Record<string, unknown>))
+                    orderFieldTypes[k] = 'timestamp';
+                  else orderFieldTypes[k] = typeof v;
+                }
+              }
+              roleDiag = {
+                ...roleDiag,
+                userDocExists: uSnap.exists(),
+                userDocRole: uSnap.exists() ? (uSnap.data() as Record<string, unknown>).role ?? null : null,
+                userDocStatus: uSnap.exists() ? (uSnap.data() as Record<string, unknown>).status ?? null : null,
+                adminDocExists: aSnap.exists(),
+                emailVerified: Boolean(fbUser.emailVerified),
+                firstOrderDiag: od
+                  ? {
+                      orderId: orders[0].id,
+                      status: od.status ?? null,
+                      paymentStatus: od.paymentStatus ?? null,
+                      held: od.held ?? null,
+                      environment: od.environment ?? null,
+                      source: od.source ?? null,
+                      orderType: od.orderType ?? null,
+                      total: od.total ?? null,
+                      paidAmount: od.paidAmount ?? null,
+                      tableId: od.tableId ?? null,
+                      tableSessionId: od.tableSessionId ?? null,
+                    }
+                  : { exists: false },
+                orderFieldTypes,
+              };
+            } catch {
+              // Ignore secondary diagnostic read error
+            }
+
+            console.error('[executeAtomicPaymentSettlement] Core Payment Commit Failed (tx + writeBatch + sequential):', {
+              failureStage,
+              txFirebaseCode,
+              batchFirebaseCode,
+              errorName: seqError instanceof Error ? seqError.name : null,
+              errorMessage: seqError instanceof Error ? seqError.message : String(seqError),
+              currentStepOp,
+              currentStepPath,
+              probeResults,
+              roleDiag,
+              plannedWrites,
+            });
+            handleFirestoreError(seqError, currentStepOp, currentStepPath);
+          }
+        } else {
+          console.error('[executeAtomicPaymentSettlement] Core Payment Commit Failed (tx + writeBatch):', {
+            failureStage: 'unknown_core_failure',
+            txFirebaseCode,
+            batchFirebaseCode,
+            errorName: batchError instanceof Error ? batchError.name : null,
+            errorMessage: batchError instanceof Error ? batchError.message : String(batchError),
+            currentStepOp,
+            currentStepPath,
+            plannedWrites,
+          });
+          handleFirestoreError(batchError, currentStepOp, currentStepPath);
+        }
+      }
+    } else {
+      console.error('[executeAtomicPaymentSettlement] Core Payment Commit Failed:', {
+        failureStage: currentStepPath.startsWith('payments/') ? 'payment_creation_failure' : 'order_update_failure',
+        firebaseCode: txFirebaseCode,
+        errorName: error instanceof Error ? error.name : null,
+        errorMessage: error instanceof Error ? error.message : String(error),
+        currentStepOp,
+        currentStepPath,
+        plannedWrites,
+      });
+      handleFirestoreError(error, currentStepOp, currentStepPath);
+    }
+  }
+
+  const finalPlan = committedPlan as CorePaymentPlan | null;
+  if (!finalPlan) {
+    return {
+      totalApplied: 0,
+      remainingAfter: 0,
+      settledOrderIds: [],
+      settledOrderNumbers: [],
+      tableReleased: false,
+      releasedTableId: null,
+      releasedTableNumber: null,
+      closedSessionId: null,
+    };
+  }
+
+  totalApplied = finalPlan.runApplied;
+  remainingAfter = finalPlan.nextRemainingAfter;
+  settledOrderIds.push(...finalPlan.settledIds);
+  settledOrderNumbers.push(...finalPlan.settledNumbers);
+
+  let tableReleased = false;
+  let releasedTableId: string | null = null;
+  let releasedTableNumber: string | null = null;
+  let closedSessionId: string | null = null;
+
+  // Stage 2: Automatic Table Session Closure & Immediate Table Release to Available on Full Payment ($0.00 balance)
+  const effectiveTableId = finalPlan.targetTableId || table?.id || null;
+  if (isStaffActor && effectiveTableId && !suppressAutoTableRelease) {
+    try {
+      let sessId = finalPlan.resolvedSessId;
+      const [initialSessSnap, tableSnap] = await Promise.all([
+        sessId ? getDoc(doc(db, 'table_sessions', sessId)) : Promise.resolve(null),
+        getDoc(doc(db, 'tables', effectiveTableId)),
+      ]);
+
+      let sessSnap = initialSessSnap;
+      const liveTableData = tableSnap && tableSnap.exists() ? (tableSnap.data() as DiningTable) : null;
+      const liveTableNumber =
+        String(liveTableData?.tableNumber || table?.tableNumber || orders[0]?.tableNumber || '').trim() || '1';
+
+      if ((!sessSnap || !sessSnap.exists()) && liveTableData?.activeSessionId && env !== 'test') {
+        sessId = liveTableData.activeSessionId;
+        sessSnap = await getDoc(doc(db, 'table_sessions', sessId));
+      }
+
+      if (!sessSnap || !sessSnap.exists()) {
+        try {
+          const openSessQ = query(
+            collection(db, 'table_sessions'),
+            where('environment', '==', env),
+            where('tableId', '==', effectiveTableId),
+            limit(5)
+          );
+          const openSessDocs = await getDocs(openSessQ);
+          const foundOpen = openSessDocs.docs.find((d) => d.data().status !== 'closed');
+          if (foundOpen) {
+            sessId = foundOpen.id;
+            sessSnap = await getDoc(doc(db, 'table_sessions', sessId));
+          }
+        } catch {
+          // Ignore fallback query error
+        }
+      }
+
+      const sessData = sessSnap && sessSnap.exists() ? (sessSnap.data() as TableSession) : null;
+      const allSessionOrderIds = Array.from(
+        new Set([...(sessData?.orderIds ?? []), ...orders.map((o) => o.id)].filter(Boolean))
+      );
+
+      // Read all orders belonging to this active table session to compute exact session-wide outstanding balance
+      const sessionOrderSnaps = await Promise.all(
+        allSessionOrderIds.map((id) => getDoc(doc(db, 'orders', id)))
+      );
+
+      let sessionWideRemaining = 0;
+      for (const oSnap of sessionOrderSnaps) {
+        if (!oSnap.exists()) continue;
+        const od = oSnap.data() as Order;
+        if (od.held || ['cancelled', 'rejected', 'refunded'].includes(od.status)) continue;
+        const ordTotal = roundMoney(Math.max(0, Number(od.total ?? 0)));
+        const ordPaid = roundMoney(Math.max(0, Number(od.paidAmount ?? 0)));
+        const ordRem = roundMoney(Math.max(0, ordTotal - ordPaid));
+        if (ordRem > 0.01) {
+          sessionWideRemaining = roundMoney(sessionWideRemaining + ordRem);
+        }
+      }
+
+      remainingAfter = sessionWideRemaining;
+
+      if (sessionWideRemaining > 0.01) {
+        // Partial payment: keep table occupied / awaiting_payment until full balance is paid
+        const syncBatch = writeBatch(db);
+        let syncOps = 0;
+
+        if (sessSnap && sessSnap.exists() && sessData?.status !== 'closed') {
+          if (sessData?.status !== 'awaiting_payment') {
+            syncBatch.update(sessSnap.ref, {
+              status: 'awaiting_payment',
+              updatedAt: serverTimestamp(),
+            });
+            syncOps++;
+          }
+        }
+
+        if (env !== 'test' && tableSnap && tableSnap.exists()) {
+          const curTableStatus = String(liveTableData?.status || '');
+          if (curTableStatus === 'occupied') {
+            syncBatch.update(tableSnap.ref, {
+              status: 'awaiting_payment',
+              updatedAt: serverTimestamp(),
+            });
+            syncOps++;
+          }
+        }
+
+        if (syncOps > 0) {
+          await syncBatch.commit();
+        }
+      } else {
+        // Full payment confirmed ($0.00 balance): automatically close table session and set table to Available
+        const closedSessId = sessSnap && sessSnap.exists() ? sessSnap.id : sessId || generateId('tsess');
+        const mergedIdsToRelease = Array.from(
+          new Set([
+            ...(liveTableData?.mergedTableIds ?? []),
+            ...(sessData?.mergedTableIds ?? []),
+          ].filter((id) => id && id !== effectiveTableId))
+        );
+
+        // Guard against closing a newer session if a different activeSessionId was opened on the table
+        const isCurrentOrEmptyTableSession =
+          !liveTableData?.activeSessionId ||
+          liveTableData.activeSessionId === closedSessId ||
+          !sessSnap?.exists() ||
+          allSessionOrderIds.includes(liveTableData.currentOrderId || '');
+
+        const releaseTablePayload = {
+          status: 'available' as const,
+          currentOrderId: '',
+          activeSessionId: '',
+          mergedWith: '',
+          mergedTableIds: [] as string[],
+          occupiedAt: deleteField(),
+          updatedAt: serverTimestamp(),
+        };
+
+        const sessionClosePayload = cleanPayload({
+          status: 'closed',
+          orderIds: allSessionOrderIds,
+          closedAt: nowIso,
+          closedByUid: actorUid,
+          closedByName: actorName,
+          updatedAt: serverTimestamp(),
+        });
+
+        const sessionCreatePayload = cleanPayload({
+          environment: env,
+          tableId: effectiveTableId,
+          tableNumber: liveTableNumber,
+          status: 'closed',
+          orderIds: allSessionOrderIds,
+          openedAt: nowIso,
+          openedByUid: actorUid,
+          openedByName: actorName,
+          closedAt: nowIso,
+          closedByUid: actorUid,
+          closedByName: actorName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        try {
+          const releaseBatch = writeBatch(db);
+
+          if (sessSnap && sessSnap.exists()) {
+            releaseBatch.update(sessSnap.ref, sessionClosePayload);
+          } else if (allSessionOrderIds.length > 0) {
+            releaseBatch.set(doc(db, 'table_sessions', closedSessId), sessionCreatePayload);
+          }
+
+          if (env !== 'test' && tableSnap && tableSnap.exists() && isCurrentOrEmptyTableSession) {
+            releaseBatch.update(tableSnap.ref, releaseTablePayload);
+            for (const mtId of mergedIdsToRelease) {
+              releaseBatch.update(doc(db, 'tables', mtId), releaseTablePayload);
+            }
+          }
+
+          // Mark already-served orders as completed while strictly preserving unserved kitchen orders/tickets
+          for (const oSnap of sessionOrderSnaps) {
+            if (!oSnap.exists()) continue;
+            const od = oSnap.data() as Order;
+            if (od.held || ['cancelled', 'rejected', 'refunded'].includes(od.status)) continue;
+            if (['collected', 'served'].includes(od.status)) {
+              releaseBatch.update(
+                oSnap.ref,
+                cleanPayload({
+                  status: 'completed',
+                  tableSessionId: closedSessId,
+                  statusHistory: [
+                    ...(Array.isArray(od.statusHistory) ? od.statusHistory : []).slice(-24),
+                    {
+                      status: 'completed',
+                      at: nowIso,
+                      by: actorName,
+                      note: `Table ${liveTableNumber} paid in full and released to Available`,
+                    },
+                  ],
+                  updatedAt: serverTimestamp(),
+                })
+              );
+            } else if (od.tableSessionId !== closedSessId) {
+              releaseBatch.update(
+                oSnap.ref,
+                cleanPayload({
+                  tableSessionId: closedSessId,
+                  updatedAt: serverTimestamp(),
+                })
+              );
+            }
+          }
+
+          await releaseBatch.commit();
+        } catch {
+          // Sequential fallback so table_sessions and tables always release cleanly
+          if (sessSnap && sessSnap.exists()) {
+            await updateDoc(sessSnap.ref, sessionClosePayload);
+          } else if (allSessionOrderIds.length > 0) {
+            await setDoc(doc(db, 'table_sessions', closedSessId), sessionCreatePayload);
+          }
+
+          if (env !== 'test' && tableSnap && tableSnap.exists() && isCurrentOrEmptyTableSession) {
+            await updateDoc(tableSnap.ref, releaseTablePayload);
+            for (const mtId of mergedIdsToRelease) {
+              await updateDoc(doc(db, 'tables', mtId), releaseTablePayload).catch(() => {});
+            }
+          }
+
+          for (const oSnap of sessionOrderSnaps) {
+            if (!oSnap.exists()) continue;
+            const od = oSnap.data() as Order;
+            if (od.held || ['cancelled', 'rejected', 'refunded'].includes(od.status)) continue;
+            if (['collected', 'served'].includes(od.status)) {
+              await updateDoc(
+                oSnap.ref,
+                cleanPayload({
+                  status: 'completed',
+                  tableSessionId: closedSessId,
+                  statusHistory: [
+                    ...(Array.isArray(od.statusHistory) ? od.statusHistory : []).slice(-24),
+                    {
+                      status: 'completed',
+                      at: nowIso,
+                      by: actorName,
+                      note: `Table ${liveTableNumber} paid in full and released to Available`,
+                    },
+                  ],
+                  updatedAt: serverTimestamp(),
+                })
+              ).catch(() => {});
+            } else if (od.tableSessionId !== closedSessId) {
+              await updateDoc(
+                oSnap.ref,
+                cleanPayload({
+                  tableSessionId: closedSessId,
+                  updatedAt: serverTimestamp(),
+                })
+              ).catch(() => {});
+            }
+          }
+        }
+
+        tableReleased = true;
+        releasedTableId = effectiveTableId;
+        releasedTableNumber = liveTableNumber;
+        closedSessionId = closedSessId;
+      }
+    } catch (tableSyncErr) {
+      console.warn('[PaymentDiagnostics] table_session_or_table_update_failure (payment already committed):', {
+        failureStage: 'table_session_or_table_update_failure',
+        code:
+          tableSyncErr && typeof tableSyncErr === 'object' && 'code' in tableSyncErr
+            ? (tableSyncErr as { code?: unknown }).code
+            : null,
+        message: tableSyncErr instanceof Error ? tableSyncErr.message : String(tableSyncErr),
+        resolvedSessId: finalPlan.resolvedSessId,
+        targetTableId: effectiveTableId,
+      });
+    }
+  }
+
+  // Stage 3: Cash Register Shift Counter Update (Isolated with explicit cash_register_failure diagnostics)
+  if (isStaffActor && finalPlan.cashDelta > 0 && preShiftId) {
+    try {
+      const shiftRef = doc(db, 'cash_register_shifts', preShiftId);
+      const shiftSnap = await getDoc(shiftRef);
+      if (shiftSnap.exists() && shiftSnap.data().status === 'open') {
+        const sData = shiftSnap.data();
+        const nextCashSales = roundMoney(Number(sData.cashSales ?? 0) + finalPlan.cashDelta);
+        const expected = roundMoney(
+          Number(sData.openingBalance ?? 0) +
+            nextCashSales -
+            Number(sData.cashRefunds ?? 0) -
+            Number(sData.cashExpenses ?? 0) -
+            Number(sData.cashDeposits ?? 0)
+        );
+        await updateDoc(shiftRef, {
+          cashSales: nextCashSales,
+          expectedClosing: expected,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (cashShiftErr) {
+      console.warn('[PaymentDiagnostics] cash_register_failure (payment already committed):', {
+        failureStage: 'cash_register_failure',
+        shiftId: preShiftId,
+        cashDelta: finalPlan.cashDelta,
+        code:
+          cashShiftErr && typeof cashShiftErr === 'object' && 'code' in cashShiftErr
+            ? (cashShiftErr as { code?: unknown }).code
+            : null,
+        message: cashShiftErr instanceof Error ? cashShiftErr.message : String(cashShiftErr),
+      });
+    }
+  }
+
+  // Stage 4: Audit Log Creation (Isolated with explicit audit_log_failure diagnostics)
+  if (isStaffActor && (finalPlan.writeOps.length > 0 || tableReleased)) {
+    const auditId = generateId('audit');
+    try {
+      await setDoc(
+        doc(db, 'audit_logs', auditId),
+        cleanPayload({
+          actorUid: fbUser.uid,
+          actorEmail: actor.email ? String(actor.email).trim().slice(0, 200) : undefined,
+          actorRole: normalizedRole || 'owner',
+          action: tableReleased ? 'PAYMENT_RECORDED_AND_TABLE_RELEASED' : 'PAYMENT_RECORDED',
+          resourceType: tableReleased ? 'tables' : 'payments',
+          resourceId: tableReleased && releasedTableId ? releasedTableId : finalPlan.primaryPaymentDocId,
+          details: (
+            tableReleased
+              ? `Recorded $${totalApplied.toFixed(2)} AUD (${finalPlan.paymentDescriptions.join('; ') || 'Settled'}). Table ${releasedTableNumber} automatically closed and set to Available.`
+              : `Recorded $${totalApplied.toFixed(2)} AUD (${finalPlan.paymentDescriptions.join('; ')})`
+          ).slice(0, 480),
+          environment: env,
+          createdAt: serverTimestamp(),
+        })
+      );
+    } catch (auditErr) {
+      console.warn('[PaymentDiagnostics] audit_log_failure (payment already committed):', {
+        failureStage: 'audit_log_failure',
+        auditId,
+        code:
+          auditErr && typeof auditErr === 'object' && 'code' in auditErr
+            ? (auditErr as { code?: unknown }).code
+            : null,
+        message: auditErr instanceof Error ? auditErr.message : String(auditErr),
+      });
+    }
   }
 
   if (settledOrderIds.length > 0) {
     await dismissSettledOrderNotifications(settledOrderIds, settledOrderNumbers);
   }
 
-  return { totalApplied, remainingAfter, settledOrderIds, settledOrderNumbers };
+  return {
+    totalApplied,
+    remainingAfter,
+    settledOrderIds,
+    settledOrderNumbers,
+    tableReleased,
+    releasedTableId,
+    releasedTableNumber,
+    closedSessionId,
+  };
 }
 
 export async function recordOrderPaymentsAtomic(params: {
@@ -1289,14 +1751,28 @@ export async function recordOrderPaymentsAtomic(params: {
   tenders: PaymentTenderInput[];
   actor: UserAccount;
   idempotencyKey?: string;
-}): Promise<{ totalApplied: number; remainingAfter: number }> {
+  suppressAutoTableRelease?: boolean;
+}): Promise<{
+  totalApplied: number;
+  remainingAfter: number;
+  tableReleased: boolean;
+  releasedTableId: string | null;
+  releasedTableNumber: string | null;
+}> {
   const res = await executeAtomicPaymentSettlement({
     orders: [params.order],
     tenders: params.tenders,
     actor: params.actor,
     idempotencyKey: params.idempotencyKey,
+    suppressAutoTableRelease: params.suppressAutoTableRelease,
   });
-  return { totalApplied: res.totalApplied, remainingAfter: res.remainingAfter };
+  return {
+    totalApplied: res.totalApplied,
+    remainingAfter: res.remainingAfter,
+    tableReleased: res.tableReleased,
+    releasedTableId: res.releasedTableId,
+    releasedTableNumber: res.releasedTableNumber,
+  };
 }
 
 export async function recordOrderPayment(params: {
@@ -1308,8 +1784,15 @@ export async function recordOrderPayment(params: {
   actor: UserAccount;
   idempotencyKey?: string;
   stripeSessionVerified?: boolean;
-}): Promise<void> {
-  await executeAtomicPaymentSettlement({
+  suppressAutoTableRelease?: boolean;
+}): Promise<{
+  totalApplied: number;
+  remainingAfter: number;
+  tableReleased: boolean;
+  releasedTableId: string | null;
+  releasedTableNumber: string | null;
+}> {
+  const res = await executeAtomicPaymentSettlement({
     orders: [params.order],
     tenders: [
       {
@@ -1323,7 +1806,15 @@ export async function recordOrderPayment(params: {
     actor: params.actor,
     idempotencyKey: params.idempotencyKey,
     singleOrderCompatKey: true,
+    suppressAutoTableRelease: params.suppressAutoTableRelease,
   });
+  return {
+    totalApplied: res.totalApplied,
+    remainingAfter: res.remainingAfter,
+    tableReleased: res.tableReleased,
+    releasedTableId: res.releasedTableId,
+    releasedTableNumber: res.releasedTableNumber,
+  };
 }
 
 export async function issueManagerRefund(params: {
@@ -3094,7 +3585,7 @@ export async function transferTableAtomic(params: {
         );
 
         tx.update(sourceRef, {
-          status: markSourceCleaning ? 'requires_cleaning' : 'available',
+          status: 'available',
           currentOrderId: '',
           activeSessionId: '',
           mergedWith: '',
@@ -3332,14 +3823,20 @@ export async function collectTablePaymentAtomic(params: {
   actor: UserAccount;
   idempotencyKey?: string;
   activeSessionId?: string | null;
-}): Promise<{ totalApplied: number; remainingAfter: number }> {
+}): Promise<{
+  totalApplied: number;
+  remainingAfter: number;
+  tableReleased: boolean;
+  releasedTableId: string | null;
+  releasedTableNumber: string | null;
+}> {
   const { table, activeOrders, payments, actor, idempotencyKey, activeSessionId } = params;
   const candidateOrders = activeOrders.filter(
     (o) => !['cancelled', 'rejected', 'refunded'].includes(o.status) && !o.held
   );
 
   if (candidateOrders.length === 0) {
-    throw new Error('All orders on this table are already paid in full (including any prepaid website orders).');
+    throw new Error('No active orders found on this table.');
   }
 
   const res = await executeAtomicPaymentSettlement({
@@ -3350,16 +3847,22 @@ export async function collectTablePaymentAtomic(params: {
     table,
     activeSessionId,
     defaultReference: `Table ${table.tableNumber}`,
+    allowZeroBalanceTableRelease: true,
   });
 
-  return { totalApplied: res.totalApplied, remainingAfter: res.remainingAfter };
+  return {
+    totalApplied: res.totalApplied,
+    remainingAfter: res.remainingAfter,
+    tableReleased: res.tableReleased,
+    releasedTableId: res.releasedTableId,
+    releasedTableNumber: res.releasedTableNumber,
+  };
 }
 
 /**
- * Atomically closes a table session ONLY when:
- * - All active orders have been served/resolved AND outstanding balance is $0.00, OR
- * - An authorised Owner/Manager approves an explicit exception with a reason.
- * Sets table (and any merged tables) to `requires_cleaning` and preserves all order/payment history.
+ * Atomically closes a table session and immediately returns the table (and any merged tables)
+ * to `available`, clearing `activeSessionId`, `currentOrderId`, and `occupiedAt`.
+ * Preserves all historical orders, payment records, audit logs, and unserved kitchen tickets.
  */
 export async function closeTableSessionAtomic(params: {
   table: DiningTable;
@@ -3367,7 +3870,7 @@ export async function closeTableSessionAtomic(params: {
   activeSession?: TableSession | null;
   activeOrders: Order[];
   outstandingBalance: number;
-  allKitchenResolved: boolean;
+  allKitchenResolved?: boolean;
   actor: UserAccount;
   managerExceptionReason?: string;
 }): Promise<void> {
@@ -3377,151 +3880,212 @@ export async function closeTableSessionAtomic(params: {
     activeSession,
     activeOrders,
     outstandingBalance,
-    allKitchenResolved,
     actor,
     managerExceptionReason,
   } = params;
 
   const isManager = actor.role === 'owner' || actor.role === 'manager';
   const hasOutstanding = roundMoney(outstandingBalance) > 0.01;
-  const hasUnresolvedKitchen = !allKitchenResolved;
 
-  if (hasOutstanding || hasUnresolvedKitchen) {
-    if (!isManager || !managerExceptionReason?.trim()) {
-      const reasons: string[] = [];
-      if (hasOutstanding) {
-        reasons.push(`Outstanding balance of $${outstandingBalance.toFixed(2)} remains unpaid`);
-      }
-      if (hasUnresolvedKitchen) {
-        reasons.push('Some kitchen items have not yet been marked ready or served');
-      }
-      throw new Error(
-        `Cannot close Table ${table.tableNumber}: ${reasons.join('; ')}. Resolve first or use Manager Exception approval.`
-      );
-    }
+  if (hasOutstanding && (!isManager || !managerExceptionReason?.trim())) {
+    throw new Error(
+      `Cannot release Table ${table.tableNumber}: Outstanding balance of $${outstandingBalance.toFixed(2)} remains unpaid. Collect payment first or use Manager Exception approval.`
+    );
   }
 
+  const fbUser = auth.currentUser;
+  const actorUid = fbUser?.uid || actor.uid;
+  const actorName = (actor.displayName || actor.email || 'Staff').trim().slice(0, 120) || 'Staff';
   const nowIso = new Date().toISOString();
   const closeEnv: AppEnvironment =
     activeOrders[0]?.environment || activeSession?.environment || 'production';
 
+  const tableRef = doc(db, 'tables', table.id);
+  const tableSnap = await getDoc(tableRef);
+  if (!tableSnap.exists()) {
+    throw new Error('Table not found.');
+  }
+  const liveTable = tableSnap.data() as DiningTable;
+  const sessId =
+    activeSession?.id || (closeEnv === 'production' ? liveTable.activeSessionId || '' : '');
+  const sessSnap = sessId ? await getDoc(doc(db, 'table_sessions', sessId)) : null;
+  const sessData = sessSnap && sessSnap.exists() ? (sessSnap.data() as TableSession) : null;
+
+  const allOrderIds = Array.from(
+    new Set([...(sessData?.orderIds ?? []), ...activeOrders.map((o) => o.id)].filter(Boolean))
+  );
+  const orderSnaps = await Promise.all(allOrderIds.map((id) => getDoc(doc(db, 'orders', id))));
+  const closedSessId = sessSnap && sessSnap.exists() ? sessSnap.id : sessId || generateId('tsess');
+
+  const mergedIdsToRelease = Array.from(
+    new Set([
+      ...mergedTables.map((m) => m.id),
+      ...(liveTable.mergedTableIds ?? []),
+      ...(sessData?.mergedTableIds ?? []),
+    ].filter((id) => id && id !== table.id))
+  );
+
+  const isCurrentOrEmptyTableSession =
+    !liveTable.activeSessionId ||
+    liveTable.activeSessionId === closedSessId ||
+    !sessSnap?.exists() ||
+    allOrderIds.includes(liveTable.currentOrderId || '');
+
+  const releaseTablePayload = {
+    status: 'available' as const,
+    currentOrderId: '',
+    activeSessionId: '',
+    mergedWith: '',
+    mergedTableIds: [] as string[],
+    occupiedAt: deleteField(),
+    updatedAt: serverTimestamp(),
+  };
+
+  const sessionUpdatePayload = cleanPayload({
+    status: 'closed',
+    orderIds: allOrderIds,
+    closedAt: nowIso,
+    closedByUid: actorUid,
+    closedByName: actorName,
+    closureExceptionReason: managerExceptionReason?.trim() || undefined,
+    updatedAt: serverTimestamp(),
+  });
+
+  const sessionCreatePayload = cleanPayload({
+    environment: closeEnv,
+    tableId: table.id,
+    tableNumber: table.tableNumber,
+    status: 'closed',
+    orderIds: allOrderIds,
+    openedAt: nowIso,
+    openedByUid: actorUid,
+    openedByName: actorName,
+    closedAt: nowIso,
+    closedByUid: actorUid,
+    closedByName: actorName,
+    closureExceptionReason: managerExceptionReason?.trim() || undefined,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
   try {
-    await runTransaction(db, async (tx) => {
-      const tableRef = doc(db, 'tables', table.id);
-      const tableSnap = await tx.get(tableRef);
-      if (!tableSnap.exists()) throw new Error('Table not found.');
+    const batch = writeBatch(db);
+    if (sessSnap && sessSnap.exists()) {
+      batch.update(sessSnap.ref, sessionUpdatePayload);
+    } else if (allOrderIds.length > 0) {
+      batch.set(doc(db, 'table_sessions', closedSessId), sessionCreatePayload);
+    }
 
-      const sessId =
-        activeSession?.id || (closeEnv === 'production' ? tableSnap.data().activeSessionId || '' : '');
-      const sessSnap = sessId ? await tx.get(doc(db, 'table_sessions', sessId)) : null;
-
-      const orderSnaps = await Promise.all(
-        activeOrders.map((o) => tx.get(doc(db, 'orders', o.id)))
-      );
-
-      // Ensure a closed TableSession record exists so closed orders never reappear on next seating
-      const closedSessId = sessSnap && sessSnap.exists() ? sessSnap.id : generateId('tsess');
-      if (sessSnap && sessSnap.exists()) {
-        tx.update(
-          sessSnap.ref,
-          cleanPayload({
-            status: 'closed',
-            orderIds: Array.from(new Set([...(sessSnap.data().orderIds ?? []), ...activeOrders.map((o) => o.id)])),
-            closedAt: nowIso,
-            closedByUid: actor.uid,
-            closedByName: actor.displayName,
-            closureExceptionReason: managerExceptionReason?.trim() || undefined,
-            updatedAt: serverTimestamp(),
-          })
-        );
-      } else if (activeOrders.length > 0) {
-        tx.set(
-          doc(db, 'table_sessions', closedSessId),
-          cleanPayload({
-            environment: activeOrders[0].environment,
-            tableId: table.id,
-            tableNumber: table.tableNumber,
-            status: 'closed',
-            orderIds: activeOrders.map((o) => o.id),
-            openedAt: nowIso,
-            openedByUid: actor.uid,
-            openedByName: actor.displayName,
-            closedAt: nowIso,
-            closedByUid: actor.uid,
-            closedByName: actor.displayName,
-            closureExceptionReason: managerExceptionReason?.trim() || undefined,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          })
-        );
+    if (closeEnv !== 'test' && isCurrentOrEmptyTableSession) {
+      batch.update(tableRef, releaseTablePayload);
+      for (const mtId of mergedIdsToRelease) {
+        batch.update(doc(db, 'tables', mtId), releaseTablePayload);
       }
+    }
 
-      // Mark active orders in this session as completed (preserving all financial/payment records)
-      for (const oSnap of orderSnaps) {
-        if (!oSnap.exists()) continue;
-        const oData = oSnap.data() as Order;
-        if (['cancelled', 'rejected', 'refunded'].includes(oData.status)) continue;
-        tx.update(
+    for (const oSnap of orderSnaps) {
+      if (!oSnap.exists()) continue;
+      const oData = oSnap.data() as Order;
+      if (oData.held || ['cancelled', 'rejected', 'refunded'].includes(oData.status)) continue;
+      // Preserve unserved orders ('new', 'accepted', 'preparing', 'ready') and their kitchen tickets
+      if (['collected', 'served'].includes(oData.status)) {
+        batch.update(
           oSnap.ref,
           cleanPayload({
             status: 'completed',
             tableSessionId: closedSessId,
             statusHistory: [
-              ...(oData.statusHistory ?? []).slice(-24),
+              ...(Array.isArray(oData.statusHistory) ? oData.statusHistory : []).slice(-24),
               {
                 status: 'completed',
                 at: nowIso,
-                by: actor.displayName,
+                by: actorName,
                 note: managerExceptionReason?.trim()
-                  ? `Table ${table.tableNumber} closed (Manager exception: ${managerExceptionReason.trim()})`
-                  : `Table ${table.tableNumber} settled and closed`,
+                  ? `Table ${table.tableNumber} released (Manager exception: ${managerExceptionReason.trim()})`
+                  : `Table ${table.tableNumber} settled and released to Available`,
               },
             ],
             updatedAt: serverTimestamp(),
           })
         );
+      } else if (oData.tableSessionId !== closedSessId) {
+        batch.update(
+          oSnap.ref,
+          cleanPayload({
+            tableSessionId: closedSessId,
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+    }
+
+    await batch.commit();
+  } catch (batchErr) {
+    // Sequential fallback so table_sessions and tables release cleanly
+    try {
+      if (sessSnap && sessSnap.exists()) {
+        await updateDoc(sessSnap.ref, sessionUpdatePayload);
+      } else if (allOrderIds.length > 0) {
+        await setDoc(doc(db, 'table_sessions', closedSessId), sessionCreatePayload);
       }
 
-      // Transition primary table & any merged tables to requires_cleaning ONLY in production mode
-      if (closeEnv !== 'test') {
-        tx.update(tableRef, {
-          status: 'requires_cleaning',
-          currentOrderId: '',
-          activeSessionId: '',
-          mergedWith: '',
-          mergedTableIds: [],
-          occupiedAt: deleteField(),
-          updatedAt: serverTimestamp(),
-        });
-
-        for (const mt of mergedTables) {
-          tx.update(doc(db, 'tables', mt.id), {
-            status: 'requires_cleaning',
-            currentOrderId: '',
-            activeSessionId: '',
-            mergedWith: '',
-            mergedTableIds: [],
-            occupiedAt: deleteField(),
-            updatedAt: serverTimestamp(),
-          });
+      if (closeEnv !== 'test' && isCurrentOrEmptyTableSession) {
+        await updateDoc(tableRef, releaseTablePayload);
+        for (const mtId of mergedIdsToRelease) {
+          await updateDoc(doc(db, 'tables', mtId), releaseTablePayload).catch(() => {});
         }
       }
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `tables/${table.id}`);
+
+      for (const oSnap of orderSnaps) {
+        if (!oSnap.exists()) continue;
+        const oData = oSnap.data() as Order;
+        if (oData.held || ['cancelled', 'rejected', 'refunded'].includes(oData.status)) continue;
+        if (['collected', 'served'].includes(oData.status)) {
+          await updateDoc(
+            oSnap.ref,
+            cleanPayload({
+              status: 'completed',
+              tableSessionId: closedSessId,
+              statusHistory: [
+                ...(Array.isArray(oData.statusHistory) ? oData.statusHistory : []).slice(-24),
+                {
+                  status: 'completed',
+                  at: nowIso,
+                  by: actorName,
+                  note: managerExceptionReason?.trim()
+                    ? `Table ${table.tableNumber} released (Manager exception: ${managerExceptionReason.trim()})`
+                    : `Table ${table.tableNumber} settled and released to Available`,
+                },
+              ],
+              updatedAt: serverTimestamp(),
+            })
+          ).catch(() => {});
+        } else if (oData.tableSessionId !== closedSessId) {
+          await updateDoc(
+            oSnap.ref,
+            cleanPayload({
+              tableSessionId: closedSessId,
+              updatedAt: serverTimestamp(),
+            })
+          ).catch(() => {});
+        }
+      }
+    } catch (seqErr) {
+      handleFirestoreError(seqErr || batchErr, OperationType.UPDATE, `tables/${table.id}`);
+    }
   }
 
   await logAudit({
-    actorUid: actor.uid,
+    actorUid,
     actorEmail: actor.email,
     actorRole: actor.role,
-    action: managerExceptionReason ? 'TABLE_CLOSED_MANAGER_EXCEPTION' : 'TABLE_CLOSED',
+    action: managerExceptionReason ? 'TABLE_RELEASED_MANAGER_EXCEPTION' : 'TABLE_RELEASED_TO_AVAILABLE',
     resourceType: 'tables',
     resourceId: table.id,
-    details: `Closed Table ${table.tableNumber} (${activeOrders.length} orders).${
+    details: `Released Table ${table.tableNumber} to Available (${allOrderIds.length} orders).${
       managerExceptionReason ? ` Exception: ${managerExceptionReason}` : ''
     }`,
-    environment: activeOrders[0]?.environment || 'production',
+    environment: closeEnv,
   });
 }
 

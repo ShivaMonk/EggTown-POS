@@ -10,10 +10,14 @@
  * Run with: npx tsx firestore.rules.test.ts
  */
 
+import fs from 'node:fs';
+import { serverTimestamp } from 'firebase/firestore';
+import { cleanPayload } from './src/lib/firestoreOps';
 import { checkHeldOrderDeletable } from './src/lib/heldOrderHelpers';
 import {
   computeTableLiveSummary,
   getOrderOutstanding,
+  isOrderLiveActive,
   isOrderUnassignedDineIn,
 } from './src/lib/tableSessionHelpers';
 import { DiningTable, KitchenTicket, Order, TableSession } from './src/types';
@@ -190,6 +194,12 @@ const isOptBool = (d: Record<string, unknown>, k: string) =>
 const isOptNumNonNeg = (d: Record<string, unknown>, k: string) =>
   !(k in d) || d[k] == null || (typeof d[k] === 'number' && (d[k] as number) >= 0);
 
+const isOptNumNonNegOrUnchanged = (
+  d: Record<string, unknown>,
+  existing: Record<string, unknown>,
+  k: string
+) => (k in existing && d[k] === existing[k]) || isOptNumNonNeg(d, k);
+
 const isEnv = (v: unknown) => typeof v === 'string' && v.length <= 16 && ['production', 'test'].includes(v);
 
 interface AuthContext {
@@ -268,15 +278,16 @@ function canOrderPaymentUpdate(
   const allowedKeys = new Set([
     'paidAmount',
     'paymentStatus',
-    'refundedAmount',
-    'discountAmount',
-    'deliveryFee',
-    'gstAmount',
     'statusHistory',
     'updatedAt',
   ]);
   if (!Object.keys(patch).every((k) => allowedKeys.has(k))) return false;
-  if (!isPosStaff(auth)) return false;
+  const isTestCustomerSelfPay =
+    !['completed', 'cancelled', 'refunded', 'rejected'].includes(String(existing.status)) &&
+    auth.emailVerified &&
+    existing.environment === 'test' &&
+    existing.customerUid === auth.uid;
+  if (!(isPosStaff(auth) || isTestCustomerSelfPay)) return false;
 
   return (
     'paymentStatus' in incoming &&
@@ -288,10 +299,6 @@ function canOrderPaymentUpdate(
     'paidAmount' in incoming &&
     typeof incoming.paidAmount === 'number' &&
     incoming.paidAmount >= 0 &&
-    isOptNumNonNeg(incoming, 'refundedAmount') &&
-    isOptNumNonNeg(incoming, 'discountAmount') &&
-    isOptNumNonNeg(incoming, 'deliveryFee') &&
-    isOptNumNonNeg(incoming, 'gstAmount') &&
     (!('statusHistory' in incoming) ||
       incoming.statusHistory == null ||
       (Array.isArray(incoming.statusHistory) && incoming.statusHistory.length <= 100)) &&
@@ -366,6 +373,10 @@ function canTableSessionStatusUpdate(
   if (incoming.updatedAt !== REQUEST_TIME) return false;
   const allowedKeys = new Set([
     'status',
+    'tableId',
+    'tableNumber',
+    'mergedTableIds',
+    'mergedTableNumbers',
     'orderIds',
     'closedAt',
     'closedByUid',
@@ -377,6 +388,8 @@ function canTableSessionStatusUpdate(
   return (
     typeof incoming.status === 'string' &&
     ['open', 'awaiting_payment', 'closed'].includes(incoming.status) &&
+    isOptStr(incoming, 'tableId', 64) &&
+    isOptStr(incoming, 'tableNumber', 32) &&
     (!('orderIds' in incoming) || (Array.isArray(incoming.orderIds) && incoming.orderIds.length <= 100)) &&
     isTimestamp(incoming.updatedAt)
   );
@@ -389,7 +402,7 @@ function canCashShiftUpdate(
 ): boolean {
   if (!auth.emailVerified) return false;
   const incoming = { ...existing, ...patch };
-  if (incoming.staffUid !== existing.staffUid) return false;
+  if ('staffUid' in existing && incoming.staffUid !== existing.staffUid) return false;
   if (incoming.updatedAt !== REQUEST_TIME) return false;
   const keys = Object.keys(patch);
   if (isPosStaff(auth) && existing.status === 'open' && incoming.status === 'open') {
@@ -435,6 +448,7 @@ function canOrderTableAllocateUpdate(
   }
 
   const allowedKeys = new Set([
+    'status',
     'tableId',
     'tableNumber',
     'tableSessionId',
@@ -477,11 +491,11 @@ function canOrderTableAllocateUpdate(
     (!('statusHistory' in incoming) ||
       incoming.statusHistory == null ||
       (Array.isArray(incoming.statusHistory) && incoming.statusHistory.length <= 100)) &&
-    isOptNumNonNeg(incoming, 'discountAmount') &&
-    isOptNumNonNeg(incoming, 'deliveryFee') &&
-    isOptNumNonNeg(incoming, 'gstAmount') &&
-    isOptNumNonNeg(incoming, 'paidAmount') &&
-    isOptNumNonNeg(incoming, 'refundedAmount') &&
+    isOptNumNonNegOrUnchanged(incoming, existing, 'discountAmount') &&
+    isOptNumNonNegOrUnchanged(incoming, existing, 'deliveryFee') &&
+    isOptNumNonNegOrUnchanged(incoming, existing, 'gstAmount') &&
+    isOptNumNonNegOrUnchanged(incoming, existing, 'paidAmount') &&
+    isOptNumNonNegOrUnchanged(incoming, existing, 'refundedAmount') &&
     isTimestamp(incoming.updatedAt)
   );
 }
@@ -597,6 +611,7 @@ function canOrderKitchenStatusUpdate(
 
   const allowedKeys = new Set([
     'status',
+    'tableSessionId',
     'items',
     'prepTimeMins',
     'statusHistory',
@@ -635,11 +650,11 @@ function canOrderKitchenStatusUpdate(
     (!('statusHistory' in incoming) ||
       incoming.statusHistory == null ||
       (Array.isArray(incoming.statusHistory) && incoming.statusHistory.length <= 100)) &&
-    isOptNumNonNeg(incoming, 'discountAmount') &&
-    isOptNumNonNeg(incoming, 'deliveryFee') &&
-    isOptNumNonNeg(incoming, 'gstAmount') &&
-    isOptNumNonNeg(incoming, 'paidAmount') &&
-    isOptNumNonNeg(incoming, 'refundedAmount') &&
+    isOptNumNonNegOrUnchanged(incoming, existing, 'discountAmount') &&
+    isOptNumNonNegOrUnchanged(incoming, existing, 'deliveryFee') &&
+    isOptNumNonNegOrUnchanged(incoming, existing, 'gstAmount') &&
+    isOptNumNonNegOrUnchanged(incoming, existing, 'paidAmount') &&
+    isOptNumNonNegOrUnchanged(incoming, existing, 'refundedAmount') &&
     isTimestamp(incoming.updatedAt)
   );
 }
@@ -1146,7 +1161,7 @@ function runSuite() {
     customerName: 'Patel',
     customerPhone: '021545454891',
     subtotal: 9.99,
-    discountAmount: null, // legacy null value should NOT block narrow payment update
+    discountAmount: 'legacy_corrupted', // non-number legacy value that MUST NOT cause payment update to fail!
     deliveryFee: null,
     gstAmount: 0.91,
     total: 9.99,
@@ -1159,7 +1174,52 @@ function runSuite() {
     updatedAt: REQUEST_TIME,
   };
 
-  const et34570PaymentCreate: Record<string, unknown> = {
+  // Verify live firestore.rules file on disk contains the exact hardened payment rules
+  const liveRulesSource = fs.readFileSync('firestore.rules', 'utf8');
+  const paymentValidatorMatch = liveRulesSource.match(/function isValidOrderPaymentUpdate\(data\)\s*\{([\s\S]*?)\}/);
+  assert(Boolean(paymentValidatorMatch), 'firestore.rules defines isValidOrderPaymentUpdate(data)');
+  const paymentValidatorBody = paymentValidatorMatch?.[1] ?? '';
+  assert(
+    !paymentValidatorBody.includes('discountAmount') &&
+      !paymentValidatorBody.includes('deliveryFee') &&
+      !paymentValidatorBody.includes('gstAmount') &&
+      !paymentValidatorBody.includes('refundedAmount'),
+    'isValidOrderPaymentUpdate does NOT validate unrelated discountAmount, deliveryFee, gstAmount, or refundedAmount fields'
+  );
+  assert(
+    liveRulesSource.includes("(!('held' in existing()) || existing().held != true)"),
+    'firestore.rules uses guarded (!(\'held\' in existing()) || existing().held != true) check'
+  );
+  assert(
+    liveRulesSource.includes("existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId))"),
+    'firestore.rules payments create supports transaction existsAfter fallback'
+  );
+
+  // Verify cleanPayload() preserves Firestore serverTimestamp() FieldValue sentinels intact
+  const rawServerTs = serverTimestamp();
+  const cleanedPayPayload = cleanPayload({
+    orderId: 'ord_mxd6eci2_cc3lbe',
+    orderNumber: 'ET-34570',
+    environment: 'production',
+    method: 'cash',
+    amount: 9.99,
+    cashReceived: 10.0,
+    changeGiven: 0.01,
+    reference: undefined,
+    status: 'confirmed',
+    idempotencyKey: 'tblpay_cash_0_ord_mxd6eci2_cc3lbe',
+    recordedByUid: ownerAuth.uid,
+    recordedByName: 'Biren Patel',
+    createdAt: rawServerTs,
+  });
+  assert(
+    cleanedPayPayload.createdAt === rawServerTs &&
+      typeof (cleanedPayPayload.createdAt as { _methodName?: unknown })._methodName === 'string',
+    'cleanPayload() preserves Firestore serverTimestamp() sentinel reference and prototype intact'
+  );
+  assert(!('reference' in cleanedPayPayload), 'cleanPayload() strips undefined optional keys cleanly');
+
+  const et34570EftposPaymentCreate: Record<string, unknown> = {
     orderId: 'ord_mxd6eci2_cc3lbe',
     orderNumber: 'ET-34570',
     environment: 'production',
@@ -1167,7 +1227,23 @@ function runSuite() {
     amount: 9.99,
     reference: 'Table 2',
     status: 'confirmed',
-    idempotencyKey: 'tblpay_1_0_ord_mxd6eci2_cc3lbe',
+    idempotencyKey: 'tblpay_eftpos_0_ord_mxd6eci2_cc3lbe',
+    recordedByUid: ownerAuth.uid,
+    recordedByName: 'Biren Patel',
+    createdAt: SERVER_TS_SENTINEL,
+  };
+
+  const et34570CashPaymentCreate: Record<string, unknown> = {
+    orderId: 'ord_mxd6eci2_cc3lbe',
+    orderNumber: 'ET-34570',
+    environment: 'production',
+    method: 'cash',
+    amount: 9.99,
+    cashReceived: 10.0,
+    changeGiven: 0.01,
+    reference: 'Table 2',
+    status: 'confirmed',
+    idempotencyKey: 'tblpay_cash_0_ord_mxd6eci2_cc3lbe',
     recordedByUid: ownerAuth.uid,
     recordedByName: 'Biren Patel',
     createdAt: SERVER_TS_SENTINEL,
@@ -1176,16 +1252,22 @@ function runSuite() {
   const et34570OrderPayPatch: Record<string, unknown> = {
     paidAmount: 9.99,
     paymentStatus: 'paid',
-    refundedAmount: 0,
-    discountAmount: 0,
-    deliveryFee: 0,
     statusHistory: [
       { status: 'payment:paid', at: new Date().toISOString(), by: 'Biren Patel', note: 'EFTPOS $9.99 (Ref: Table 2)' },
     ],
     updatedAt: SERVER_TS_SENTINEL,
   };
 
-  // Owner / Administrator / Manager / Cashier allowed to record payment on served website dine-in order #ET-34570
+  // Unrelated financial field repairs in order payment patch are REJECTED by strict affectedKeys
+  assert(
+    !canOrderPaymentUpdate(ownerAuth, 'ord_mxd6eci2_cc3lbe', et34570AssignedDoc, {
+      ...et34570OrderPayPatch,
+      discountAmount: 0,
+    }),
+    'Order payment update rejects unrelated discountAmount modification'
+  );
+
+  // Owner / Administrator / Manager / Cashier allowed to record BOTH EFTPOS and Cash payment on served website dine-in order #ET-34570
   for (const [label, staffAuth] of [
     ['Owner', ownerAuth],
     ['Administrator', adminAuth],
@@ -1193,12 +1275,35 @@ function runSuite() {
     ['Cashier', cashierAuth],
   ] as const) {
     assert(
-      canPaymentCreate(staffAuth, 'pay_tblpay_1_0_ord_mxd6eci2_cc3lbe', { ...et34570PaymentCreate, recordedByUid: staffAuth.uid }, true),
-      `${label} allowed payment create for #ET-34570`
+      canPaymentCreate(
+        staffAuth,
+        'pay_tblpay_eftpos_0_ord_mxd6eci2_cc3lbe',
+        { ...et34570EftposPaymentCreate, recordedByUid: staffAuth.uid },
+        true
+      ),
+      `${label} allowed EFTPOS payment create for #ET-34570`
+    );
+    assert(
+      canPaymentCreate(
+        staffAuth,
+        'pay_tblpay_cash_0_ord_mxd6eci2_cc3lbe',
+        { ...et34570CashPaymentCreate, recordedByUid: staffAuth.uid },
+        true
+      ),
+      `${label} allowed CASH payment create ($9.99, $10.00 tendered, $0.01 change) for #ET-34570`
     );
     assert(
       canOrderPaymentUpdate(staffAuth, 'ord_mxd6eci2_cc3lbe', et34570AssignedDoc, et34570OrderPayPatch),
       `${label} allowed payment update on served legacy website order #ET-34570`
+    );
+    assert(
+      canOrderPaymentUpdate(
+        staffAuth,
+        'ord_mxd6eci2_cc3lbe',
+        { ...et34570AssignedDoc, status: 'completed' },
+        et34570OrderPayPatch
+      ),
+      `${label} allowed payment update on completed order with outstanding balance`
     );
   }
 
@@ -1210,7 +1315,7 @@ function runSuite() {
     ['Customer', customerAuth],
   ] as const) {
     assert(
-      !canPaymentCreate(deniedAuth, 'pay_denied_1', { ...et34570PaymentCreate, recordedByUid: deniedAuth.uid }, true),
+      !canPaymentCreate(deniedAuth, 'pay_denied_1', { ...et34570EftposPaymentCreate, recordedByUid: deniedAuth.uid }, true),
       `${label} DENIED production payment create`
     );
     assert(
@@ -1231,19 +1336,19 @@ function runSuite() {
 
   // Backdated / zero / uid-spoofed payment creates DENIED
   assert(
-    !canPaymentCreate(ownerAuth, 'pay_zero', { ...et34570PaymentCreate, amount: 0 }, true),
+    !canPaymentCreate(ownerAuth, 'pay_zero', { ...et34570EftposPaymentCreate, amount: 0 }, true),
     'Zero-amount payment create DENIED'
   );
   assert(
-    !canPaymentCreate(ownerAuth, 'pay_spoof_uid', { ...et34570PaymentCreate, recordedByUid: cashierAuth.uid }, true),
+    !canPaymentCreate(ownerAuth, 'pay_spoof_uid', { ...et34570EftposPaymentCreate, recordedByUid: cashierAuth.uid }, true),
     'UID-spoofed payment create DENIED'
   );
   assert(
-    !canPaymentCreate(ownerAuth, 'pay_backdate', { ...et34570PaymentCreate, createdAt: '2020-01-01T00:00:00Z' }, true),
+    !canPaymentCreate(ownerAuth, 'pay_backdate', { ...et34570EftposPaymentCreate, createdAt: '2020-01-01T00:00:00Z' }, true),
     'Backdated payment create DENIED'
   );
 
-  // Partial payment updates session/table to awaiting_payment without closing, final payment restores active 'occupied'/'open' for Close Table
+  // Partial payment updates session/table to awaiting_payment without closing; full payment ($0.00 balance) automatically closes session and releases table to Available
   const et34570Session = {
     environment: 'production',
     tableId: 'tbl_mxd6461g_5cbq0b',
@@ -1265,23 +1370,60 @@ function runSuite() {
       ownerAuth,
       'tsess_et34570_t2',
       { ...et34570Session, status: 'awaiting_payment' },
-      { status: 'open', updatedAt: SERVER_TS_SENTINEL }
+      {
+        status: 'closed',
+        orderIds: ['ord_mxd6eci2_cc3lbe'],
+        closedAt: new Date().toISOString(),
+        closedByUid: ownerAuth.uid,
+        closedByName: 'Biren Patel',
+        updatedAt: SERVER_TS_SENTINEL,
+      }
     ),
-    'Session stays open (never auto-closed) after final payment until Close Table'
+    'Session automatically transitions to closed once full payment ($0.00 remaining) is confirmed'
   );
   assert(
     canTableOccupancyUpdate(
       ownerAuth,
       'tbl_mxd6461g_5cbq0b',
-      { ...table1Doc, tableNumber: '2', status: 'awaiting_payment', activeSessionId: 'tsess_et34570_t2' },
-      { status: 'occupied', updatedAt: SERVER_TS_SENTINEL }
+      { ...table1Doc, tableNumber: '2', status: 'occupied', activeSessionId: 'tsess_et34570_t2', currentOrderId: 'ord_mxd6eci2_cc3lbe' },
+      {
+        status: 'available',
+        currentOrderId: '',
+        activeSessionId: '',
+        mergedWith: '',
+        mergedTableIds: [],
+        occupiedAt: null,
+        updatedAt: SERVER_TS_SENTINEL,
+      }
     ),
-    'Table remains occupied (never auto-released) after payment in full'
+    'Table immediately transitions to available and clears activeSessionId, currentOrderId, occupiedAt upon full payment'
+  );
+  assert(
+    canOrderKitchenStatusUpdate(
+      ownerAuth,
+      'ord_mxd6eci2_cc3lbe',
+      et34570AssignedDoc,
+      {
+        status: 'completed',
+        tableSessionId: 'tsess_et34570_t2',
+        statusHistory: [
+          {
+            status: 'completed',
+            at: new Date().toISOString(),
+            by: 'Biren Patel',
+            note: 'Table 2 automatically closed and released to Available after full payment',
+          },
+        ],
+        updatedAt: SERVER_TS_SENTINEL,
+      }
+    ),
+    'Served order transitions cleanly to completed with tableSessionId preserved when table session auto-closes'
   );
 
-  // Paid & served Table 2 summary preserves kitchen 'collected' (Served) and enables Close Table ($0.00 due)
+  // Verify automatic removal from Active Tables & Live Orders once session is closed and table is released to Available
   const et34570PaidOrder = {
     ...(et34570Before as Order),
+    status: 'completed',
     tableId: 'tbl_mxd6461g_5cbq0b',
     tableNumber: '2',
     tableSessionId: 'tsess_et34570_t2',
@@ -1289,15 +1431,45 @@ function runSuite() {
     paidAmount: 9.99,
     paymentStatus: 'paid',
   } as Order;
-  const table2PaidSummary = computeTableLiveSummary({
-    table: { id: 'tbl_mxd6461g_5cbq0b', tableNumber: '2', capacity: 4, status: 'occupied', activeSessionId: 'tsess_et34570_t2' } as DiningTable,
+  const closedTable2Session: TableSession = {
+    id: 'tsess_et34570_t2',
+    environment: 'production',
+    tableId: 'tbl_mxd6461g_5cbq0b',
+    tableNumber: '2',
+    status: 'closed',
+    orderIds: ['ord_mxd6eci2_cc3lbe'],
+    openedAt: new Date().toISOString(),
+    closedAt: new Date().toISOString(),
+  };
+  const table2AutoReleasedSummary = computeTableLiveSummary({
+    table: {
+      id: 'tbl_mxd6461g_5cbq0b',
+      tableNumber: '2',
+      capacity: 4,
+      status: 'available',
+      currentOrderId: '',
+      activeSessionId: '',
+    } as DiningTable,
     allTables: [],
     orders: [et34570PaidOrder],
-    tableSessions: [{ id: 'tsess_et34570_t2', environment: 'production', tableId: 'tbl_mxd6461g_5cbq0b', tableNumber: '2', status: 'open', orderIds: ['ord_mxd6eci2_cc3lbe'], openedAt: new Date().toISOString() } as TableSession],
+    tableSessions: [closedTable2Session],
   });
-  assert(table2PaidSummary.outstandingBalance === 0, 'Table 2 balance is $0.00 after payment');
-  assert(table2PaidSummary.allKitchenResolved === true, 'Table 2 preserves Served kitchen status after payment');
-  assert(table2PaidSummary.effectiveStatus === 'occupied', 'Table 2 stays occupied after payment until Close Table');
+  assert(table2AutoReleasedSummary.activeOrders.length === 0, 'Closed table session orders are removed from Active Tables');
+  assert(table2AutoReleasedSummary.activeSession === null, 'Closed table session is cleared from Table 2 summary');
+  assert(table2AutoReleasedSummary.outstandingBalance === 0, 'Table 2 balance is $0.00 after auto-release');
+  assert(table2AutoReleasedSummary.effectiveStatus === 'available', 'Table 2 immediately displays as Available');
+  assert(!isOrderLiveActive(et34570PaidOrder, [closedTable2Session]), 'Fully paid & served order in closed session leaves Live Orders queue');
+
+  // Verify unserved kitchen orders (e.g. 'preparing') keep their preparation status and remain active in KDS/Live Orders even if paid
+  const unservedPaidOrder: Order = {
+    ...et34570PaidOrder,
+    id: 'ord_unserved_preparing',
+    status: 'preparing',
+  };
+  assert(
+    isOrderLiveActive(unservedPaidOrder, [closedTable2Session]),
+    'Unserved order (preparing) remains active in Live Orders & KDS until kitchen marks it served'
+  );
 
   // Prepaid website order + unpaid POS order on same table: only unpaid balance ($12.00) is due
   const prepaidWebOrder: Order = {

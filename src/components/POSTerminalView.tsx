@@ -55,10 +55,10 @@ import { db, formatUserFriendlyError } from '../lib/firebase';
 import {
   addItemsToTableSessionAtomic,
   cancelHeldOrderAtomic,
+  closeTableSessionAtomic,
   createOrderAtomic,
   deleteHeldOrderAtomic,
   deleteMultipleHeldOrdersAtomic,
-  markTableCleanedAtomic,
   recordOrderPaymentsAtomic,
   resumeHeldOrderAtomic,
   submitResumedOrderAtomic,
@@ -78,7 +78,7 @@ import {
   formatOccupancyDuration,
   formatSourceLabel,
   getOrderOutstanding,
-  isOrderCancelledOrVoid,
+  isOrderLiveActive,
   isOrderUnassignedDineIn,
   TABLE_STATUS_META,
   TableLiveSummary,
@@ -437,14 +437,8 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
   );
 
   const liveActiveOrdersCount = useMemo(
-    () =>
-      orders.filter(
-        (o) =>
-          !o.held &&
-          !isOrderCancelledOrVoid(o) &&
-          (o.status !== 'completed' || getOrderOutstanding(o) > 0)
-      ).length,
-    [orders]
+    () => orders.filter((o) => isOrderLiveActive(o, tableSessions)).length,
+    [orders, tableSessions]
   );
 
   const heldOrders = useMemo(
@@ -1086,13 +1080,31 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
     }
   };
 
-  const handleMarkTableCleaned = async (table: DiningTable) => {
-    if (!userAccount) return;
+  const handleReleasePaidTable = async (summary: TableLiveSummary) => {
+    if (!userAccount || submitting) return;
+    setSubmitting(true);
     try {
-      await markTableCleanedAtomic({ table, actor: userAccount, environment });
-      addToast('success', `Table ${table.tableNumber} marked as cleaned and available.`);
+      await closeTableSessionAtomic({
+        table: summary.table,
+        activeSession: summary.activeSession,
+        activeOrders: summary.activeOrders,
+        mergedTables: summary.mergedTables,
+        outstandingBalance: summary.outstandingBalance,
+        allKitchenResolved: summary.allKitchenResolved,
+        actor: userAccount,
+      });
+      if (selectedTableId === summary.table.id) {
+        await resetCart({ discardResumedFromFirestore: false });
+        setSelectedTableId('');
+      }
+      addToast(
+        'success',
+        `Payment successful. Table ${summary.table.tableNumber} is now available.`
+      );
     } catch (err) {
-      addToast('error', formatUserFriendlyError(err, 'Could not update table status.'));
+      addToast('error', formatUserFriendlyError(err, 'Could not release table.'));
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -1325,6 +1337,8 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
           })),
           actor: userAccount,
           idempotencyKey,
+          // Keep newly seated dine-in tables occupied while fresh food is entering preparation (Req 13)
+          suppressAutoTableRelease: orderType === 'dine_in',
         });
         runningPaid = payRes.totalApplied;
       }
@@ -1468,6 +1482,7 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
         <POSLiveOrdersTab
           orders={orders}
           tables={tables}
+          tableSessions={tableSessions}
           onAssignTable={(o) => setAssigningOrder(o)}
           onOpenTableInPos={(tId) => switchTableSafely(tId, true)}
           onPrintReceipt={(o) => setReceiptOrder(o)}
@@ -1488,8 +1503,7 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
           onOpenTableInPos={(tId) => switchTableSafely(tId, true)}
           onCollectPayment={(s) => setTablePaymentModal({ summary: s, split: false })}
           onTransferTable={(s) => setTransferModalSummary(s)}
-          onCloseTable={(s) => setCloseModalSummary(s)}
-          onMarkCleaned={handleMarkTableCleaned}
+          onReleasePaidTable={(s) => void handleReleasePaidTable(s)}
         />
       )}
 
@@ -2123,16 +2137,6 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
                   );
                 })}
               </select>
-              {selectedTableSummary?.effectiveStatus === 'requires_cleaning' && (
-                <button
-                  type="button"
-                  onClick={() => handleMarkTableCleaned(selectedTableSummary.table)}
-                  className="min-h-[38px] rounded-lg bg-purple-600 hover:bg-purple-700 text-white px-2.5 text-[11px] font-extrabold inline-flex items-center gap-1 shrink-0"
-                  title="Mark Table as Cleaned"
-                >
-                  <Sparkles className="h-3.5 w-3.5" /> Clean
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => setShowCustomerDetails((v) => !v)}
@@ -2755,35 +2759,28 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
                   </button>
                 </div>
               ) : combinedOutstanding > 0.01 ? (
-                <div className="grid grid-cols-3 gap-1.5">
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => void handleProceedTablePayment(false)}
-                    className="col-span-2 min-h-[46px] flex items-center justify-center gap-1.5 rounded-xl bg-[#FFC107] hover:bg-[#F59E0B] text-[#0D1729] px-3 py-2 text-xs sm:text-sm font-extrabold shadow-xs disabled:opacity-40"
-                  >
-                    <Receipt className="h-4 w-4" />
-                    <span>Pay {formatAUD(selectedTableSummary.outstandingBalance)}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => setCloseModalSummary(selectedTableSummary)}
-                    className="min-h-[46px] flex items-center justify-center gap-1 rounded-xl bg-purple-600 hover:bg-purple-700 text-white px-2.5 py-2 text-xs font-extrabold shadow-xs disabled:opacity-40"
-                  >
-                    <Lock className="h-3.5 w-3.5" />
-                    <span>Close</span>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void handleProceedTablePayment(false)}
+                  className="w-full min-h-[46px] flex items-center justify-center gap-1.5 rounded-xl bg-[#FFC107] hover:bg-[#F59E0B] text-[#0D1729] px-3 py-2 text-xs sm:text-sm font-extrabold shadow-xs disabled:opacity-40"
+                >
+                  <Receipt className="h-4 w-4" />
+                  <span>Pay {formatAUD(selectedTableSummary.outstandingBalance)}</span>
+                </button>
               ) : (
                 <button
                   type="button"
                   disabled={submitting}
-                  onClick={() => setCloseModalSummary(selectedTableSummary)}
-                  className="w-full min-h-[46px] flex items-center justify-center gap-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white px-4 py-2 text-sm font-extrabold shadow-xs disabled:opacity-40"
+                  onClick={() => void handleReleasePaidTable(selectedTableSummary)}
+                  className="w-full min-h-[46px] flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 text-sm font-extrabold shadow-xs disabled:opacity-40"
                 >
-                  <Lock className="h-4 w-4" />
-                  <span>Close Table (Fully Paid)</span>
+                  <CheckCircle2 className="h-4 w-4" />
+                  <span>
+                    {submitting
+                      ? 'Releasing...'
+                      : `Release Table ${selectedTableSummary.table.tableNumber} to Available`}
+                  </span>
                 </button>
               )}
             </div>
@@ -3313,7 +3310,7 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
           onPrintBill={() => handlePrintConsolidatedTableBill(selectedTableSummary)}
           onDownloadPdf={() => handleDownloadConsolidatedTableBillPdf(selectedTableSummary)}
           onProceedPayment={() => void handleProceedTablePayment(false)}
-          onCloseTable={() => setCloseModalSummary(selectedTableSummary)}
+          onReleaseTable={() => void handleReleasePaidTable(selectedTableSummary)}
         />
       )}
 
@@ -3372,6 +3369,12 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
           summary={tablePaymentModal.summary}
           initialSplitMode={Boolean(tablePaymentModal.split)}
           onClose={() => setTablePaymentModal(null)}
+          onPaid={(res) => {
+            if (res?.tableReleased) {
+              void resetCart({ discardResumedFromFirestore: false });
+              setSelectedTableId('');
+            }
+          }}
         />
       )}
 
@@ -3396,6 +3399,7 @@ export const POSTerminalView: React.FC<POSTerminalViewProps> = ({
           onClose={() => setCloseModalSummary(null)}
           onClosed={() => {
             void resetCart({ discardResumedFromFirestore: false });
+            setSelectedTableId('');
           }}
         />
       )}

@@ -19,11 +19,11 @@ import {
   formatOccupancyDuration,
   formatSourceLabel,
   getOrderOutstanding,
-  isOrderCancelledOrVoid,
+  isOrderLiveActive,
   TABLE_STATUS_META,
   TableLiveSummary,
 } from '../lib/tableSessionHelpers';
-import { DiningTable, Order } from '../types';
+import { DiningTable, Order, TableSession } from '../types';
 
 export type PosWorkspaceTab =
   | 'new_order'
@@ -35,6 +35,7 @@ export type PosWorkspaceTab =
 interface POSLiveOrdersTabProps {
   orders: Order[];
   tables: DiningTable[];
+  tableSessions?: TableSession[];
   onAssignTable: (order: Order) => void;
   onOpenTableInPos: (tableId: string) => void;
   onPrintReceipt: (order: Order) => void;
@@ -43,16 +44,12 @@ interface POSLiveOrdersTabProps {
 export const POSLiveOrdersTab: React.FC<POSLiveOrdersTabProps> = ({
   orders,
   tables,
+  tableSessions,
   onAssignTable,
   onOpenTableInPos,
   onPrintReceipt,
 }) => {
-  const activeOrders = orders.filter(
-    (o) =>
-      !o.held &&
-      !isOrderCancelledOrVoid(o) &&
-      (o.status !== 'completed' || getOrderOutstanding(o) > 0)
-  );
+  const activeOrders = orders.filter((o) => isOrderLiveActive(o, tableSessions));
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto ios-scroll p-4 bg-[#FFF8ED]/55 rounded-2xl border border-slate-200">
@@ -314,8 +311,7 @@ interface POSActiveTablesTabProps {
   onOpenTableInPos: (tableId: string) => void;
   onCollectPayment: (summary: TableLiveSummary) => void;
   onTransferTable: (summary: TableLiveSummary) => void;
-  onCloseTable: (summary: TableLiveSummary) => void;
-  onMarkCleaned: (table: DiningTable) => void;
+  onReleasePaidTable: (summary: TableLiveSummary) => void;
 }
 
 export const POSActiveTablesTab: React.FC<POSActiveTablesTabProps> = ({
@@ -323,8 +319,7 @@ export const POSActiveTablesTab: React.FC<POSActiveTablesTabProps> = ({
   onOpenTableInPos,
   onCollectPayment,
   onTransferTable,
-  onCloseTable,
-  onMarkCleaned,
+  onReleasePaidTable,
 }) => {
   return (
     <div className="flex-1 min-h-0 overflow-y-auto ios-scroll p-4 bg-[#FFF8ED]/55 rounded-2xl border border-slate-200 space-y-4">
@@ -338,7 +333,7 @@ export const POSActiveTablesTab: React.FC<POSActiveTablesTabProps> = ({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5 text-[11px] font-bold text-slate-700">
-          {(['available', 'occupied', 'reserved', 'awaiting_payment', 'requires_cleaning', 'disabled'] as const).map(
+          {(['available', 'occupied', 'reserved', 'awaiting_payment', 'disabled'] as const).map(
             (st) => (
               <span key={st} className="inline-flex items-center gap-1">
                 <span className={`h-2.5 w-2.5 rounded-full ${TABLE_STATUS_META[st].dotClass}`} />
@@ -414,9 +409,7 @@ export const POSActiveTablesTab: React.FC<POSActiveTablesTabProps> = ({
                     </div>
                   ) : (
                     <p className="text-xs text-slate-500 py-2">
-                      {s.effectiveStatus === 'requires_cleaning'
-                        ? 'Table cleared — awaiting cleaning confirmation.'
-                        : s.effectiveStatus === 'disabled'
+                      {s.effectiveStatus === 'disabled'
                         ? 'Table disabled by administrator.'
                         : 'Ready for new dine-in guests.'}
                     </p>
@@ -424,15 +417,7 @@ export const POSActiveTablesTab: React.FC<POSActiveTablesTabProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
-                  {s.effectiveStatus === 'requires_cleaning' ? (
-                    <button
-                      type="button"
-                      onClick={() => onMarkCleaned(s.table)}
-                      className="w-full min-h-[40px] rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
-                    >
-                      <Sparkles className="h-3.5 w-3.5" /> Mark as Cleaned
-                    </button>
-                  ) : s.effectiveStatus === 'disabled' ? (
+                  {s.effectiveStatus === 'disabled' ? (
                     <span className="text-[11px] text-slate-400 font-semibold w-full text-center py-2">
                       Enable in Tables &amp; QR
                     </span>
@@ -456,6 +441,16 @@ export const POSActiveTablesTab: React.FC<POSActiveTablesTabProps> = ({
                           <CreditCard className="h-3.5 w-3.5" /> Pay
                         </button>
                       )}
+                      {isOccupied && s.outstandingBalance <= 0.01 && (
+                        <button
+                          type="button"
+                          onClick={() => onReleasePaidTable(s)}
+                          className="h-10 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1"
+                          title="Release Prepaid Table to Available"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" /> Release
+                        </button>
+                      )}
                       {isOccupied && (
                         <button
                           type="button"
@@ -464,16 +459,6 @@ export const POSActiveTablesTab: React.FC<POSActiveTablesTabProps> = ({
                           title="Transfer Table"
                         >
                           <ArrowRightLeft className="h-4 w-4" />
-                        </button>
-                      )}
-                      {isOccupied && (
-                        <button
-                          type="button"
-                          onClick={() => onCloseTable(s)}
-                          className="h-10 px-2.5 rounded-xl border border-purple-300 bg-purple-50 hover:bg-purple-100 text-purple-800 text-xs font-bold"
-                          title="Close Table"
-                        >
-                          Close
                         </button>
                       )}
                     </>

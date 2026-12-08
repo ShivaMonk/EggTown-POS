@@ -45,7 +45,6 @@ export const TransferTableModal: React.FC<{
   const { tables, orders, tableSessions, payments, userAccount, addToast } = useApp();
   const [targetId, setTargetId] = useState('');
   const [reason, setReason] = useState('');
-  const [markSourceCleaning, setMarkSourceCleaning] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
   const availableTargets = useMemo(() => {
@@ -74,11 +73,11 @@ export const TransferTableModal: React.FC<{
         activeOrders: sourceSummary.activeOrders,
         actor: userAccount,
         reason: reason.trim() || undefined,
-        markSourceCleaning,
+        markSourceCleaning: false,
       });
       addToast(
         'success',
-        `Transferred Table ${sourceSummary.table.tableNumber} -> Table ${targetTable.tableNumber}. KDS & POS updated.`
+        `Transferred Table ${sourceSummary.table.tableNumber} -> Table ${targetTable.tableNumber}. Table ${sourceSummary.table.tableNumber} is now available.`
       );
       onTransferred?.(targetTable.id);
       onClose();
@@ -151,16 +150,6 @@ export const TransferTableModal: React.FC<{
             />
           </div>
 
-          <label className="flex items-center gap-2 text-xs font-semibold text-slate-700">
-            <input
-              type="checkbox"
-              checked={markSourceCleaning}
-              onChange={(e) => setMarkSourceCleaning(e.target.checked)}
-              className="rounded border-slate-300"
-            />
-            Mark Table {sourceSummary.table.tableNumber} as &quot;Requires Cleaning&quot; after transfer
-          </label>
-
           <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
             <button
               type="button"
@@ -205,7 +194,6 @@ export const MergeTablesModal: React.FC<{
         (s) =>
           s.table.id !== primarySummary.table.id &&
           s.effectiveStatus !== 'disabled' &&
-          s.effectiveStatus !== 'requires_cleaning' &&
           s.table.mergedWith !== primarySummary.table.id
       );
   }, [tables, orders, tableSessions, payments, primarySummary.table.id]);
@@ -327,7 +315,7 @@ export const TablePaymentModal: React.FC<{
   summary: TableLiveSummary;
   initialSplitMode?: boolean;
   onClose: () => void;
-  onPaid?: () => void;
+  onPaid?: (result?: { tableReleased: boolean; remainingAfter: number; tableNumber: string }) => void;
 }> = ({ summary, initialSplitMode = false, onClose, onPaid }) => {
   const { userAccount, addToast } = useApp();
   const [splitWays, setSplitWays] = useState(initialSplitMode ? 2 : 1);
@@ -372,23 +360,25 @@ export const TablePaymentModal: React.FC<{
 
   const handleConfirmPayment = async () => {
     if (!userAccount || submitting) return;
-    const tendersToRun: SplitRow[] =
-      rows.length > 0
-        ? rows
-        : [
-            {
-              id: 'single',
-              method,
-              amount: roundMoney(Math.min(parseFloat(amountInput) || remainingUnpaid, summary.outstandingBalance)),
-              cashReceived:
-                method === 'cash'
-                  ? roundMoney(parseFloat(cashReceived) || summary.outstandingBalance)
-                  : undefined,
-              reference: reference.trim() || undefined,
-            },
-          ];
+    const isAlreadyZeroBalance = summary.outstandingBalance <= 0.01;
+    const tendersToRun: SplitRow[] = isAlreadyZeroBalance
+      ? []
+      : rows.length > 0
+      ? rows
+      : [
+          {
+            id: 'single',
+            method,
+            amount: roundMoney(Math.min(parseFloat(amountInput) || remainingUnpaid, summary.outstandingBalance)),
+            cashReceived:
+              method === 'cash'
+                ? roundMoney(parseFloat(cashReceived) || summary.outstandingBalance)
+                : undefined,
+            reference: reference.trim() || undefined,
+          },
+        ];
 
-    if (tendersToRun.length === 0 || tendersToRun[0].amount <= 0) {
+    if (!isAlreadyZeroBalance && (tendersToRun.length === 0 || tendersToRun[0].amount <= 0)) {
       addToast('warning', 'Enter a valid payment amount.');
       return;
     }
@@ -404,15 +394,20 @@ export const TablePaymentModal: React.FC<{
         activeSessionId: summary.activeSession?.id,
       });
       setPayIdemKey(generateId('tblpay'));
+      const dynamicTableNum = res.releasedTableNumber || summary.table.tableNumber;
+      const released = Boolean(res.tableReleased || res.remainingAfter <= 0.01);
+
       addToast(
         'success',
-        res.totalApplied > 0
-          ? `Recorded ${formatAUD(res.totalApplied)} for Table ${summary.table.tableNumber}. ${
-              res.remainingAfter <= 0.01 ? 'Table paid in full!' : `Remaining: ${formatAUD(res.remainingAfter)}`
-            }`
-          : `Payment already recorded for Table ${summary.table.tableNumber}.`
+        released
+          ? `Payment successful. Table ${dynamicTableNum} is now available.`
+          : `Recorded ${formatAUD(res.totalApplied)} for Table ${dynamicTableNum}. Remaining: ${formatAUD(res.remainingAfter)}`
       );
-      onPaid?.();
+      onPaid?.({
+        tableReleased: released,
+        remainingAfter: res.remainingAfter,
+        tableNumber: dynamicTableNum,
+      });
       onClose();
     } catch (err) {
       addToast('error', formatUserFriendlyError(err, 'Unable to record payment. Please check your permissions or try again.'));
@@ -461,10 +456,26 @@ export const TablePaymentModal: React.FC<{
           )}
 
           {summary.outstandingBalance <= 0.01 ? (
-            <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-5 text-center space-y-2">
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-5 text-center space-y-3">
               <CheckCircle2 className="h-8 w-8 text-emerald-600 mx-auto" />
-              <p className="font-extrabold text-slate-900">All orders on Table {summary.table.tableNumber} are paid in full!</p>
-              <p className="text-xs text-slate-600">You can now close the table once all food is served.</p>
+              <p className="font-extrabold text-slate-900">
+                All orders on Table {summary.table.tableNumber} are paid in full ($0.00 due).
+              </p>
+              {summary.hasUnservedItems && (
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                  Note: Some items are still being prepared in the kitchen. Releasing the table preserves all active kitchen tickets untouched.
+                </p>
+              )}
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleConfirmPayment}
+                className="w-full min-h-[46px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm disabled:opacity-50"
+              >
+                {submitting
+                  ? 'Releasing Table...'
+                  : `Release Table ${summary.table.tableNumber} to Available`}
+              </button>
             </div>
           ) : (
             <>
@@ -655,7 +666,7 @@ export const CloseTableModal: React.FC<{
 
   const hasOutstanding = summary.outstandingBalance > 0.01;
   const hasUnresolvedKitchen = !summary.allKitchenResolved;
-  const needsException = hasOutstanding || hasUnresolvedKitchen;
+  const needsException = hasOutstanding;
 
   const canSubmit = !needsException || (isManagerOrOwner && exceptionReason.trim().length >= 5);
 
@@ -675,12 +686,12 @@ export const CloseTableModal: React.FC<{
       });
       addToast(
         'success',
-        `Table ${summary.table.tableNumber} closed and marked "Requires Cleaning". Historical records preserved.`
+        `Payment successful. Table ${summary.table.tableNumber} is now available.`
       );
       onClosed?.();
       onClose();
     } catch (err) {
-      addToast('error', formatUserFriendlyError(err, 'Unable to close table. Please check your permissions or try again.'));
+      addToast('error', formatUserFriendlyError(err, 'Unable to release table. Please check your permissions or try again.'));
     } finally {
       setSubmitting(false);
     }
@@ -692,7 +703,7 @@ export const CloseTableModal: React.FC<{
         <div className="flex items-center justify-between bg-[#0D1729] px-5 py-4 text-white">
           <div className="flex items-center gap-2">
             <Lock className="h-5 w-5 text-[#FFC107]" />
-            <h3 className="text-base font-extrabold">Close Table {summary.table.tableNumber}</h3>
+            <h3 className="text-base font-extrabold">Release Table {summary.table.tableNumber}</h3>
           </div>
           <button
             type="button"
@@ -724,7 +735,7 @@ export const CloseTableModal: React.FC<{
             <div className="flex justify-between">
               <span className="text-slate-600">Kitchen Status</span>
               <span className={`font-bold ${hasUnresolvedKitchen ? 'text-amber-700' : 'text-emerald-700'}`}>
-                {hasUnresolvedKitchen ? 'Items Still Preparing' : 'All Orders Ready / Served'}
+                {hasUnresolvedKitchen ? 'Items Still Preparing (Preserved on KDS)' : 'All Orders Ready / Served'}
               </span>
             </div>
           </div>
@@ -734,13 +745,10 @@ export const CloseTableModal: React.FC<{
               <div className="flex items-start gap-2">
                 <ShieldAlert className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
                 <div>
-                  <p className="font-extrabold">Settlement / Kitchen Check Not Met</p>
+                  <p className="font-extrabold">Unpaid Balance Check</p>
                   <ul className="mt-1 list-disc list-inside space-y-0.5">
                     {hasOutstanding && (
                       <li>Unpaid balance of {formatAUD(summary.outstandingBalance)} remains.</li>
-                    )}
-                    {hasUnresolvedKitchen && (
-                      <li>One or more orders are still active in the kitchen.</li>
                     )}
                   </ul>
                 </div>
@@ -761,14 +769,14 @@ export const CloseTableModal: React.FC<{
                 </div>
               ) : (
                 <p className="font-semibold text-red-700">
-                  Collect full payment and wait for kitchen completion, or ask a Manager/Owner for exception approval.
+                  Collect full payment to release automatically, or ask a Manager/Owner for exception approval.
                 </p>
               )}
             </div>
           ) : (
-            <div className="rounded-xl bg-purple-50 border border-purple-200 p-3 text-xs text-purple-900 font-medium">
-              Closing this table completes the session, preserves all order &amp; payment history, and marks{' '}
-              <strong>Table {summary.table.tableNumber}</strong> as <strong>Requires Cleaning</strong>.
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-900 font-medium">
+              Releasing this prepaid table closes the session, preserves all order, payment &amp; kitchen records, and immediately sets{' '}
+              <strong>Table {summary.table.tableNumber}</strong> to <strong>Available</strong>.
             </div>
           )}
 
@@ -784,13 +792,13 @@ export const CloseTableModal: React.FC<{
               type="button"
               disabled={!canSubmit || submitting}
               onClick={handleCloseTable}
-              className="rounded-xl bg-purple-600 hover:bg-purple-700 text-white px-5 py-2 text-xs font-extrabold disabled:opacity-40"
+              className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2 text-xs font-extrabold disabled:opacity-40"
             >
               {submitting
-                ? 'Closing...'
+                ? 'Releasing...'
                 : needsException
-                ? 'Approve Exception & Close Table'
-                : 'Close Table & Mark Cleaning'}
+                ? 'Approve Exception & Release Table'
+                : 'Release Table to Available'}
             </button>
           </div>
         </div>

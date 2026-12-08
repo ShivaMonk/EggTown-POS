@@ -61,7 +61,7 @@ interface ExpandedTableOrderModalProps {
   onPrintBill: () => void;
   onDownloadPdf: () => void;
   onProceedPayment: () => void;
-  onCloseTable: () => void;
+  onReleaseTable: () => void;
 }
 
 export const ExpandedTableOrderModal: React.FC<ExpandedTableOrderModalProps> = ({
@@ -75,7 +75,7 @@ export const ExpandedTableOrderModal: React.FC<ExpandedTableOrderModalProps> = (
   onPrintBill,
   onDownloadPdf,
   onProceedPayment,
-  onCloseTable,
+  onReleaseTable,
 }) => {
   const productImageMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -405,7 +405,7 @@ export const ExpandedTableOrderModal: React.FC<ExpandedTableOrderModalProps> = (
             </button>
           </div>
           <div className="flex items-center gap-2">
-            {combinedOutstanding > 0.01 && (
+            {combinedOutstanding > 0.01 ? (
               <button
                 type="button"
                 onClick={() => {
@@ -417,18 +417,19 @@ export const ExpandedTableOrderModal: React.FC<ExpandedTableOrderModalProps> = (
                 <Receipt className="h-4 w-4" />
                 Proceed to Payment ({formatAUD(combinedOutstanding)})
               </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onReleaseTable();
+                }}
+                className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 text-xs sm:text-sm font-extrabold shadow-xs"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                Release Table to Available
+              </button>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                onCloseTable();
-              }}
-              className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white px-4 py-2 text-xs sm:text-sm font-extrabold shadow-xs"
-            >
-              <Lock className="h-4 w-4" />
-              Close Table
-            </button>
           </div>
         </div>
       </div>

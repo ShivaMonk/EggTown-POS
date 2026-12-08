@@ -110,6 +110,32 @@ export function getOrderOutstanding(order: Order): number {
   return remaining <= 0.01 ? 0 : remaining;
 }
 
+export function isOrderLiveActive(order: Order, tableSessions: TableSession[] = []): boolean {
+  if (order.held) return false;
+  if (isOrderCancelledOrVoid(order)) return false;
+  const hasBalance = getOrderOutstanding(order) > 0;
+  if (hasBalance) return true;
+  if (order.status === 'completed') return false;
+  if (['collected', 'served'].includes(order.status)) {
+    if (order.orderType !== 'dine_in') return false;
+    const isClosedSession = tableSessions.some(
+      (s) =>
+        s.status === 'closed' &&
+        (s.id === order.tableSessionId || (s.orderIds ?? []).includes(order.id))
+    );
+    if (isClosedSession) return false;
+    const hasOpenSession = tableSessions.some(
+      (s) =>
+        s.status !== 'closed' &&
+        (s.id === order.tableSessionId ||
+          (s.orderIds ?? []).includes(order.id) ||
+          (order.tableId && s.tableId === order.tableId))
+    );
+    if (!hasOpenSession) return false;
+  }
+  return true;
+}
+
 export interface TableLiveSummary {
   table: DiningTable;
   effectiveStatus: TableStatus;
@@ -164,6 +190,11 @@ export function computeTableLiveSummary(params: {
   const closedSessionIds = new Set<string>(
     tableSessions.filter((s) => s.status === 'closed').map((s) => s.id)
   );
+  const closedSessionOrderIds = new Set<string>(
+    tableSessions
+      .filter((s) => s.status === 'closed')
+      .flatMap((s) => s.orderIds ?? [])
+  );
 
   // Locate active open/awaiting_payment session for this table
   let activeSession: TableSession | null = null;
@@ -194,7 +225,10 @@ export function computeTableLiveSummary(params: {
       if (isOrderCancelledOrVoid(order)) return false;
 
       // Never include orders belonging to an explicitly closed session
-      if (order.tableSessionId && closedSessionIds.has(order.tableSessionId)) {
+      if (
+        (order.tableSessionId && closedSessionIds.has(order.tableSessionId)) ||
+        closedSessionOrderIds.has(order.id)
+      ) {
         return false;
       }
 
@@ -263,7 +297,7 @@ export function computeTableLiveSummary(params: {
     ['new', 'accepted', 'preparing'].includes(o.status)
   );
 
-  // Effective status derivation (respecting disabled / requires_cleaning / reserved when empty)
+  // Effective status derivation (no intermediate requires_cleaning state — tables transition directly to available)
   let effectiveStatus: TableStatus = table.status || 'available';
   if (table.status === 'disabled') {
     effectiveStatus = 'disabled';
@@ -280,8 +314,6 @@ export function computeTableLiveSummary(params: {
     } else {
       effectiveStatus = 'occupied';
     }
-  } else if (table.status === 'requires_cleaning') {
-    effectiveStatus = 'requires_cleaning';
   } else if (table.status === 'reserved') {
     effectiveStatus = 'reserved';
   } else if (table.mergedWith) {

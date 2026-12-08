@@ -199,7 +199,7 @@ export const OrdersView: React.FC = () => {
     if (!payingOrder || !userAccount || submittingPayment) return;
     setSubmittingPayment(true);
     try {
-      await recordOrderPayment({
+      const res = await recordOrderPayment({
         order: payingOrder,
         method: payMethod,
         amount: parseFloat(payAmount) || 0,
@@ -208,7 +208,17 @@ export const OrdersView: React.FC = () => {
         idempotencyKey: payIdemKey,
       });
       setPayIdemKey(generateId('ordpay'));
-      addToast('success', `Recorded ${payMethod.toUpperCase()} payment on #${payingOrder.orderNumber}.`);
+      if (res.tableReleased && res.releasedTableNumber) {
+        addToast(
+          'success',
+          `Payment successful. Table ${res.releasedTableNumber} is now available.`
+        );
+      } else {
+        addToast(
+          'success',
+          `Recorded ${payMethod.toUpperCase()} payment on #${payingOrder.orderNumber}.`
+        );
+      }
       setPayingOrder(null);
       setPayRef('');
     } catch (err) {

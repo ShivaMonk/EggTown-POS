@@ -108,10 +108,6 @@ export const AssignTableModal: React.FC<AssignTableModalProps> = ({
       setErrorMsg(`Table ${summary.table.tableNumber} is disabled.`);
       return;
     }
-    if (summary.effectiveStatus === 'requires_cleaning') {
-      setErrorMsg(`Table ${summary.table.tableNumber} requires cleaning before seating guests.`);
-      return;
-    }
     if (
       (summary.effectiveStatus === 'occupied' ||
         summary.effectiveStatus === 'awaiting_payment' ||
@@ -163,7 +159,7 @@ export const AssignTableModal: React.FC<AssignTableModalProps> = ({
 
         {/* Status Legend */}
         <div className="flex flex-wrap items-center gap-3 px-5 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700">
-          {(['available', 'occupied', 'reserved', 'awaiting_payment', 'requires_cleaning', 'disabled'] as const).map(
+          {(['available', 'occupied', 'reserved', 'awaiting_payment', 'disabled'] as const).map(
             (st) => (
               <span key={st} className="inline-flex items-center gap-1.5">
                 <span className={`h-2.5 w-2.5 rounded-full ${TABLE_STATUS_META[st].dotClass}`} />
@@ -252,9 +248,7 @@ export const AssignTableModal: React.FC<AssignTableModalProps> = ({
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5">
                 {tableSummaries.map((summary) => {
                   const style = TABLE_STATUS_META[summary.effectiveStatus];
-                  const isDisabled =
-                    summary.effectiveStatus === 'disabled' ||
-                    summary.effectiveStatus === 'requires_cleaning';
+                  const isDisabled = summary.effectiveStatus === 'disabled';
                   const isCurrent = order.tableId === summary.table.id;
                   const isBusy = submittingTableId === summary.table.id;
 

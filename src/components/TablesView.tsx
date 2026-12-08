@@ -30,7 +30,7 @@ import { formatAUD, generateId } from '../lib/calculations';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   cleanPayload,
-  markTableCleanedAtomic,
+  closeTableSessionAtomic,
   updateTableQrConfig,
 } from '../lib/firestoreOps';
 import {
@@ -67,7 +67,6 @@ const ALL_STATUSES: TableStatus[] = [
   'occupied',
   'reserved',
   'awaiting_payment',
-  'requires_cleaning',
   'disabled',
 ];
 
@@ -279,13 +278,25 @@ export const TablesView: React.FC = () => {
     }
   };
 
-  const handleMarkCleaned = async (table: DiningTable) => {
+  const handleReleasePaidTable = async (summary: TableLiveSummary) => {
     if (!userAccount) return;
     try {
-      await markTableCleanedAtomic({ table, actor: userAccount, environment });
-      addToast('success', `Table ${table.tableNumber} marked cleaned and Available.`);
+      await closeTableSessionAtomic({
+        table: summary.table,
+        activeSession: summary.activeSession,
+        activeOrders: summary.activeOrders,
+        mergedTables: summary.mergedTables,
+        outstandingBalance: summary.outstandingBalance,
+        allKitchenResolved: summary.allKitchenResolved,
+        actor: userAccount,
+      });
+      addToast(
+        'success',
+        `Payment successful. Table ${summary.table.tableNumber} is now available.`
+      );
+      setSelectedTableId(null);
     } catch (err) {
-      addToast('error', err instanceof Error ? err.message : 'Failed to mark table cleaned.');
+      addToast('error', err instanceof Error ? err.message : 'Failed to release table.');
     }
   };
 
@@ -610,8 +621,6 @@ export const TablesView: React.FC = () => {
                     <p className="font-semibold text-amber-900 truncate">
                       {t.reservationName} {t.reservationTime || ''}
                     </p>
-                  ) : summary.effectiveStatus === 'requires_cleaning' ? (
-                    <p className="font-bold text-purple-800">Tap to mark table cleaned</p>
                   ) : summary.effectiveStatus === 'disabled' ? (
                     <p className="font-semibold text-slate-500">Disabled from service</p>
                   ) : (
@@ -772,48 +781,45 @@ export const TablesView: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Primary POS & Cleaning Actions */}
+                {/* Primary POS & Payment / Release Actions */}
                 <div className="grid sm:grid-cols-2 gap-2.5">
-                  {selectedSummary.effectiveStatus === 'requires_cleaning' ? (
-                    <button
-                      type="button"
-                      onClick={() => handleMarkCleaned(selectedTable)}
-                      className="sm:col-span-2 flex items-center justify-center gap-2 rounded-xl bg-purple-600 hover:bg-purple-700 py-3 text-sm font-extrabold text-white shadow-sm"
-                    >
-                      <Sparkles className="h-4 w-4" />
-                      Mark Table Cleaned &amp; Available
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={selectedSummary.effectiveStatus === 'disabled'}
-                      onClick={() => {
-                        setActiveTableForPos(selectedTable);
-                        setPosInitialTab('new_order');
-                        setSelectedTableId(null);
-                        setActiveSection('pos');
-                      }}
-                      className="flex items-center justify-center gap-2 rounded-xl bg-[#F5B700] hover:bg-[#FFD13B] py-2.5 px-4 text-xs sm:text-sm font-extrabold text-[#0B162C] disabled:opacity-40"
-                    >
-                      <ShoppingCart className="h-4 w-4" />
-                      {selectedSummary.activeOrders.length > 0
-                        ? 'Open in POS / Add Items'
-                        : 'Start Dine-In Order in POS'}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    disabled={selectedSummary.effectiveStatus === 'disabled'}
+                    onClick={() => {
+                      setActiveTableForPos(selectedTable);
+                      setPosInitialTab('new_order');
+                      setSelectedTableId(null);
+                      setActiveSection('pos');
+                    }}
+                    className="flex items-center justify-center gap-2 rounded-xl bg-[#F5B700] hover:bg-[#FFD13B] py-2.5 px-4 text-xs sm:text-sm font-extrabold text-[#0B162C] disabled:opacity-40"
+                  >
+                    <ShoppingCart className="h-4 w-4" />
+                    {selectedSummary.activeOrders.length > 0
+                      ? 'Open in POS / Add Items'
+                      : 'Start Dine-In Order in POS'}
+                  </button>
 
                   {selectedSummary.activeOrders.length > 0 && (
-                    <button
-                      type="button"
-                      disabled={selectedSummary.outstandingBalance <= 0.01}
-                      onClick={() => setPaymentModalMode('full')}
-                      className="flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 py-2.5 px-4 text-xs sm:text-sm font-extrabold text-white disabled:opacity-40"
-                    >
-                      <CreditCard className="h-4 w-4" />
-                      {selectedSummary.outstandingBalance <= 0.01
-                        ? 'Paid in Full'
-                        : `Collect Payment (${formatAUD(selectedSummary.outstandingBalance)})`}
-                    </button>
+                    selectedSummary.outstandingBalance > 0.01 ? (
+                      <button
+                        type="button"
+                        onClick={() => setPaymentModalMode('full')}
+                        className="flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 py-2.5 px-4 text-xs sm:text-sm font-extrabold text-white"
+                      >
+                        <CreditCard className="h-4 w-4" />
+                        Collect Payment ({formatAUD(selectedSummary.outstandingBalance)})
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleReleasePaidTable(selectedSummary)}
+                        className="flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 py-2.5 px-4 text-xs sm:text-sm font-extrabold text-white"
+                      >
+                        <CheckCircle2 className="h-4 w-4" />
+                        Release Table to Available
+                      </button>
+                    )
                   )}
                 </div>
 
@@ -862,13 +868,6 @@ export const TablesView: React.FC = () => {
                       className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 font-bold text-slate-800 hover:bg-slate-50"
                     >
                       <History className="h-3.5 w-3.5" /> Order History
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowCloseModal(true)}
-                      className="col-span-2 sm:col-span-3 inline-flex items-center justify-center gap-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 px-3 py-2.5 font-extrabold text-white"
-                    >
-                      <Lock className="h-3.5 w-3.5" /> Close Table &amp; Mark Requires Cleaning
                     </button>
                   </div>
                 )}
@@ -942,8 +941,7 @@ export const TablesView: React.FC = () => {
 
                 {/* Reservation Controls (Only when empty) */}
                 {selectedSummary.activeOrders.length === 0 &&
-                  selectedSummary.effectiveStatus !== 'disabled' &&
-                  selectedSummary.effectiveStatus !== 'requires_cleaning' && (
+                  selectedSummary.effectiveStatus !== 'disabled' && (
                     <div className="rounded-xl border border-slate-200 p-3.5 space-y-2 text-xs">
                       <div className="flex items-center justify-between">
                         <p className="font-bold text-slate-800">Table Reservation</p>
@@ -1147,12 +1145,18 @@ export const TablesView: React.FC = () => {
           summary={selectedSummary}
           initialSplitMode={paymentModalMode === 'split'}
           onClose={() => setPaymentModalMode(null)}
+          onPaid={(res) => {
+            if (res?.tableReleased) {
+              setSelectedTableId(null);
+            }
+          }}
         />
       )}
       {selectedSummary && showCloseModal && (
         <CloseTableModal
           summary={selectedSummary}
           onClose={() => setShowCloseModal(false)}
+          onClosed={() => setSelectedTableId(null)}
         />
       )}
       {selectedSummary && showHistoryModal && (
